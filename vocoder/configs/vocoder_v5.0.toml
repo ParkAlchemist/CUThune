@@ -22,7 +22,7 @@ split_seed = 1337
 
 batch_size = 8
 validation_batch_size = 8
-num_workers = 4
+num_workers = 6
 persistent_workers = true
 prefetch_factor = 2
 pin_memory = true
