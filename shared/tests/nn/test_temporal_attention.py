@@ -37,23 +37,25 @@ def test_rope_preserves_shape_and_norm() -> None:
 
 def test_rope_position_zero_is_identity() -> None:
     rope = RotaryPositionEmbedding(
-        head_dimension=16,
+        head_dimension=32,
+        base=500.0,
+        partial_rotary_factor=0.5,
     )
 
     x = torch.randn(
         2,
-        4,
+        8,
+        1,
         32,
-        16,
     )
 
     y = rope(x)
 
-    assert torch.allclose(
-        y[:, :, 0, :],
-        x[:, :, 0, :],
+    torch.testing.assert_close(
+        y,
+        x,
         atol=1e-6,
-        rtol=1e-5,
+        rtol=1e-6,
     )
 
 
@@ -304,5 +306,65 @@ def test_context_attention_runs_on_cuda() -> None:
 
     for buffer in attention.buffers():
         assert buffer.device.type == device.type
+
+
+def test_rope_preserves_vector_norm() -> None:
+    rope = RotaryPositionEmbedding(
+        32,
+        partial_rotary_factor=0.5,
+    )
+
+    value = torch.randn(
+        2,
+        8,
+        128,
+        32,
+    )
+
+    rotated = rope(value)
+
+    torch.testing.assert_close(
+        rotated.float().norm(dim=-1),
+        value.float().norm(dim=-1),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+
+def test_partial_rope_preserves_tail() -> None:
+    rope = RotaryPositionEmbedding(
+        32,
+        partial_rotary_factor=0.5,
+    )
+
+    value = torch.randn(
+        2,
+        8,
+        128,
+        32,
+    )
+
+    rotated = rope(value)
+
+    torch.testing.assert_close(
+        rotated[..., 16:],
+        value[..., 16:],
+        atol=0.0,
+        rtol=0.0,
+    )
+
+
+def test_sliding_window_mask_has_exact_width() -> None:
+    mask = (
+        RoPETemporalSelfAttention1d
+        ._sliding_window_mask(
+            sequence_length=128,
+            window_size=63,
+            device=torch.device("cpu"),
+        )
+    )
+
+    assert int(mask[64].sum()) == 63
+    assert bool(torch.diagonal(mask).all())
 
 
