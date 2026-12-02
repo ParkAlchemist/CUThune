@@ -14,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from shared.src.chiptune_shared.nn.blocks.convnext import ConvNeXtContextBlock1d, MultiKernelConvNeXtContextBlock1d
+from shared.src.chiptune_shared.nn.blocks.featurewise_linear_modulation import BoundedFiLMOutput
 from shared.src.chiptune_shared.nn.blocks.global_response_norm import GlobalResponseNorm1d
 from shared.src.chiptune_shared.nn.blocks.temporal_attention import RoPETemporalSelfAttention1d
 from vocoder.src.nes_vocoder.config.schema import VocoderExperimentConfig
@@ -664,6 +665,35 @@ def rms_embedding_metrics(
                 rms_diag.layer_scale_max_abs.detach().cpu()
             ),
         })
+
+    return metrics
+
+
+def film_metrics(
+        film_diag: list[BoundedFiLMOutput | None] | None
+) -> dict[str, float]:
+    metrics = {}
+    if film_diag is not None:
+        for idx, film in enumerate(film_diag):
+            if film is not None:
+                prefix = f"decoder_film/layer_{idx}"
+                metrics.update({
+                    f"{prefix}/scale_delta_mean": float(
+                        film.scale_delta_mean.detach().cpu()
+                    ),
+                    f"{prefix}/scale_delta_max_abs": float(
+                        film.scale_delta_max_abs.detach().cpu()
+                    ),
+                    f"{prefix}/shift_mean": float(
+                        film.shift_mean.detach().cpu()
+                    ),
+                    f"{prefix}/shift_max_abs": float(
+                        film.shift_max_abs.detach().cpu()
+                    ),
+                    f"{prefix}/modulation_ratio": float(
+                        film.modulation_ratio.detach().cpu()
+                    ),
+                })
 
     return metrics
 

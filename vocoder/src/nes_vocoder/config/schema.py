@@ -457,6 +457,17 @@ class RMSEmbeddingConfig:
     remap_to_activity: bool = True
 
 
+@dataclass(frozen=True)
+class FiLMConfig:
+    flags: tuple[bool, ...] = (False, False, False, False)
+    feature_channels: tuple[int, ...] = (128, 64, 32, 16)
+    hidden_channels: tuple[int, ...] = (64, 64, 32, 32)
+    kernel_sizes: tuple[int, ...] = (3, 3, 3, 3)
+    scale_bounds: tuple[float, ...] = (0.20, 0.15, 0.10, 0.05)
+    shift_bounds: tuple[float, ...] = (0.040, 0.025, 0.015, 0.005)
+
+
+
 @dataclass
 class VocoderGeneratorModelConfig:
     activation: ActivationType = "snake_beta"
@@ -481,6 +492,7 @@ class VocoderGeneratorModelConfig:
     eca: ECAConfig = field(default_factory=ECAConfig)
     context: ContextTrunkConfig = field(default_factory=ContextTrunkConfig)
     rms_embedding: RMSEmbeddingConfig = field(default_factory=RMSEmbeddingConfig)
+    decoder_film: FiLMConfig = field(default_factory=FiLMConfig)
 
 
 @dataclass

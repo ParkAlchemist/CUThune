@@ -14,6 +14,7 @@ from torch.nn.utils.parametrize import (
 
 from shared.src.chiptune_shared.nn.blocks.channel_attention import ECABlock1d
 from shared.src.chiptune_shared.nn.blocks.convnext import ConvNeXtContextTrunk1d
+from shared.src.chiptune_shared.nn.blocks.featurewise_linear_modulation import BoundedTemporalFiLM1d, BoundedFiLMOutput
 from vocoder.src.nes_vocoder.config.schema import (
     VocoderGeneratorModelConfig,
     ActivationType, SnakeBetaConfig, AliasFreeConfig,
@@ -44,6 +45,7 @@ class GeneratorForwardOutput:
     audio: torch.Tensor
     pre_tanh: torch.Tensor
     rms_embedding: RMSEnvelopeEmbeddingOutput | None = None
+    decoder_film: list[BoundedFiLMOutput | None] | None = None
 
 
 def get_padding(kernel_size: int, dilation: int = 1) -> int:
@@ -284,18 +286,12 @@ class RMSEnvelopeEmbedding(nn.Module):
     def __init__(
         self,
         *,
-        output_channels: int,
         hidden_channels: int = 64,
         kernel_size: int = 7,
         layer_scale_initial: float = 1e-3,
         remap_to_activity: bool = True,
     ) -> None:
         super().__init__()
-
-        if output_channels <= 0:
-            raise ValueError(
-                "output_channels must be positive."
-            )
 
         if hidden_channels <= 0:
             raise ValueError(
@@ -314,8 +310,6 @@ class RMSEnvelopeEmbedding(nn.Module):
                 "non-negative."
             )
 
-        self.output_channels = output_channels
-
         self.remap_to_activity = remap_to_activity
 
         self.input_projection = nn.Conv1d(
@@ -330,24 +324,13 @@ class RMSEnvelopeEmbedding(nn.Module):
 
         self.output_projection = nn.Conv1d(
             in_channels=hidden_channels,
-            out_channels=output_channels,
-            kernel_size=1,
+            out_channels=hidden_channels,
+            kernel_size=3,
+            padding=1,
             bias=False,
         )
 
-        self.layer_scale = nn.Parameter(
-            torch.full(
-                (output_channels,),
-                fill_value=layer_scale_initial,
-                dtype=torch.float32,
-            )
-        )
-
         self.reset_parameters()
-
-    def zero_biases(self) -> None:
-        nn.init.zeros_(self.input_projection.bias)
-        nn.init.zeros_(self.output_projection.bias)
 
     def reset_parameters(self) -> None:
         nn.init.normal_(
@@ -381,7 +364,7 @@ class RMSEnvelopeEmbedding(nn.Module):
         embedding = self.input_projection(activity)
         embedding = self.activation(embedding)
         embedding = self.output_projection(embedding)
-        embedding = embedding * self.layer_scale[None, :, None]
+        embedding = self.activation(embedding)
 
         return embedding, activity
 
@@ -425,11 +408,25 @@ class CQTUHiFiGANGenerator(nn.Module):
         )
 
         self.rms_embedding = RMSEnvelopeEmbedding(
-            output_channels=model_config.upsample_initial_channel,
             hidden_channels=model_config.rms_embedding.hidden_channels,
             kernel_size=model_config.rms_embedding.kernel_size,
             layer_scale_initial=model_config.rms_embedding.layer_scale_initial,
             remap_to_activity=model_config.rms_embedding.remap_to_activity,
+        ) if model_config.rms_embedding.enabled else None
+
+        self.rms_layer_scale = nn.Parameter(
+            torch.full(
+                (model_config.upsample_initial_channel,),
+                fill_value=model_config.rms_embedding.layer_scale_initial,
+                dtype=torch.float32,
+            )
+        ) if model_config.rms_embedding.enabled else None
+
+        self.rms_context_projection = nn.Conv1d(
+            in_channels=model_config.rms_embedding.hidden_channels,
+            out_channels=model_config.upsample_initial_channel,
+            kernel_size=1,
+            bias=False,
         ) if model_config.rms_embedding.enabled else None
 
         context_config = model_config.context
@@ -460,6 +457,7 @@ class CQTUHiFiGANGenerator(nn.Module):
 
         self.ups = nn.ModuleList()
         self.mrf_ecas = nn.ModuleList()
+        self.films = nn.ModuleList()
         self.resblocks = nn.ModuleList()
 
         current_channels = model_config.upsample_initial_channel
@@ -511,7 +509,31 @@ class CQTUHiFiGANGenerator(nn.Module):
             else:
                 self.mrf_ecas.append(nn.Identity())
 
+
+
             current_channels = next_channels
+
+        for enabled, feature_channel, hidden_channel, kernel_size, scale_bound, shift_bound in zip(
+            self.config.decoder_film.flags,
+            self.config.decoder_film.feature_channels,
+            self.config.decoder_film.hidden_channels,
+            self.config.decoder_film.kernel_sizes,
+            self.config.decoder_film.scale_bounds,
+            self.config.decoder_film.shift_bounds,
+        ):
+            if enabled:
+                self.films.append(
+                    BoundedTemporalFiLM1d(
+                        condition_channels=self.config.rms_embedding.hidden_channels,
+                        feature_channels=feature_channel,
+                        hidden_channels=hidden_channel,
+                        kernel_size=kernel_size,
+                        scale_bound=scale_bound,
+                        shift_bound=shift_bound,
+                    )
+                )
+            else:
+                self.films.append(nn.Identity())
 
         self.activation_post = get_activation(model_config.activation, current_channels, model_config.snake_beta, model_config.alias_free)
 
@@ -579,25 +601,28 @@ class CQTUHiFiGANGenerator(nn.Module):
         cqt_features = self.conv_pre(cqt)
 
         rms_diagnostics = None
+        film_diagnostics = []
 
-        if self.rms_embedding is not None:
+        if self.config.rms_embedding.enabled:
             rms_features, rms_activity = self.rms_embedding(rms_envelope)
 
-            if cqt_features.shape != rms_features.shape:
+            rms_context = self.rms_context_projection(rms_features) * self.rms_layer_scale[None, :, None]
+
+            if cqt_features.shape != rms_context.shape:
                 raise RuntimeError(
                     "CQT and RMS embeddings have "
                     "different shapes: "
                     f"{tuple(cqt_features.shape)} "
                     f"versus "
-                    f"{tuple(rms_features.shape)}."
+                    f"{tuple(rms_context.shape)}."
                 )
 
-            x = cqt_features + rms_features
+            x = cqt_features + rms_context
 
             if return_diagnostics:
                 rms_diagnostics = self._rms_diagnostics(
                     activity=rms_activity,
-                    rms_features=rms_features,
+                    rms_features=rms_context,
                     cqt_features=cqt_features,
                 )
         else:
@@ -608,7 +633,7 @@ class CQTUHiFiGANGenerator(nn.Module):
         num_resblocks_per_stage = len(self.config.resblock_kernel_sizes)
         resblock_index = 0
 
-        for up, eca in zip(self.ups, self.mrf_ecas):
+        for up, eca, film in zip(self.ups, self.mrf_ecas, self.films):
             x = F.leaky_relu(x, negative_slope=0.1)
             x = up(x)
 
@@ -623,6 +648,18 @@ class CQTUHiFiGANGenerator(nn.Module):
 
             x = eca(x)
 
+            diag = film(
+                features=x,
+                condition=rms_features,
+                return_diagnostics=return_diagnostics,
+            )
+
+            if return_diagnostics:
+                film_diagnostics.append(diag)
+                x = diag.output
+            else:
+                x = diag
+
         x = self.activation_post(x)
         pre_tanh = self.conv_post(x).float()
 
@@ -633,6 +670,7 @@ class CQTUHiFiGANGenerator(nn.Module):
                 audio=audio,
                 pre_tanh=pre_tanh,
                 rms_embedding=rms_diagnostics,
+                decoder_film=film_diagnostics,
             )
 
         return audio
@@ -654,7 +692,7 @@ class CQTUHiFiGANGenerator(nn.Module):
         rms_detached = rms_features.detach().float()
         cqt_detached = cqt_features.detach().float()
 
-        layer_scale = self.rms_embedding.layer_scale.detach().float()
+        layer_scale = self.rms_layer_scale.detach().float()
 
         return RMSEnvelopeEmbeddingOutput(
             activity_mean=activity_detached.mean(),

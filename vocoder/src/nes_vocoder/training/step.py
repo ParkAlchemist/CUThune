@@ -10,7 +10,7 @@ from vocoder.src.nes_vocoder.losses.objective import VocoderLossBundle, compute_
     family_balanced_discriminator_loss, discriminator_family_losses
 from vocoder.src.nes_vocoder.training.logging import (
     discriminator_branch_metrics,
-    discriminator_health_metrics, waveform_diagnostic_metrics, rms_embedding_metrics,
+    discriminator_health_metrics, waveform_diagnostic_metrics, rms_embedding_metrics, film_metrics,
 )
 from vocoder.src.nes_vocoder.models.generator import GeneratorForwardOutput
 
@@ -150,6 +150,7 @@ def vocoder_train_micro_step(
             fake_audio_for_g = generator_output.audio
             pre_tanh_for_g = generator_output.pre_tanh
             rms_diag = generator_output.rms_embedding
+            film_diag = generator_output.decoder_film
 
             discriminator_outputs_g = discriminator(
                 real_audio.float(),
@@ -209,6 +210,12 @@ def vocoder_train_micro_step(
     losses.update(
         rms_embedding_metrics(
             rms_diag=rms_diag,
+        )
+    )
+
+    losses.update(
+        film_metrics(
+            film_diag=film_diag,
         )
     )
 
