@@ -104,7 +104,7 @@ def test_alias_free_wrapper_preserves_shape(length: int):
     assert torch.isfinite(y).all()
 
 
-from vocoder.src.nes_vocoder.models.generator import SnakeBeta
+from vocoder.src.nes_vocoder.models.blocks.snake_beta import SnakeBeta
 
 
 def test_alias_free_snake_beta_shape_and_gradient():

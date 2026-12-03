@@ -20,7 +20,7 @@ from shared.src.chiptune_shared.nn.blocks.temporal_attention import RoPETemporal
 from vocoder.src.nes_vocoder.config.schema import VocoderExperimentConfig
 from typing import TYPE_CHECKING
 
-from vocoder.src.nes_vocoder.models.generator import RMSEnvelopeEmbeddingOutput
+from vocoder.src.nes_vocoder.models.blocks.rms_embedding import RMSEnvelopeEmbeddingOutput
 
 if TYPE_CHECKING:
     from vocoder.src.nes_vocoder.training.context import (

@@ -3,7 +3,8 @@ from torch import nn
 from torch.nn.utils.parametrize import is_parametrized
 
 from vocoder.src.nes_vocoder.config.schema import VocoderGeneratorModelConfig
-from vocoder.src.nes_vocoder.models.generator import RMSEnvelopeEmbedding, CQTUHiFiGANGenerator
+from vocoder.src.nes_vocoder.models.generator import CQTUHiFiGANGenerator
+from vocoder.src.nes_vocoder.models.blocks.rms_embedding import RMSEnvelopeEmbedding
 
 
 def test_rms_embedding_silence_remains_zero_after_update() -> None:
