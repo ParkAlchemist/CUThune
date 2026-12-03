@@ -309,9 +309,9 @@ class CQTUHiFiGANGenerator(nn.Module):
                 features=x,
                 condition=rms_features,
                 return_diagnostics=return_diagnostics,
-            )
+            ) if isinstance(film, BoundedTemporalFiLM1d) else x
 
-            if return_diagnostics:
+            if return_diagnostics and isinstance(diag, BoundedFiLMOutput):
                 film_diagnostics.append(diag)
                 x = diag.output
             else:

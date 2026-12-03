@@ -9,7 +9,6 @@ from vocoder.src.nes_vocoder.models.blocks.rms_embedding import RMSEnvelopeEmbed
 
 def test_rms_embedding_silence_remains_zero_after_update() -> None:
     module = RMSEnvelopeEmbedding(
-        output_channels=32,
         hidden_channels=8,
         kernel_size=7,
         layer_scale_initial=1e-3,
@@ -24,7 +23,7 @@ def test_rms_embedding_silence_remains_zero_after_update() -> None:
     active_envelope = torch.zeros(
         2,
         1,
-        32,
+        8,
     )
 
     active_output, _ = module(
@@ -36,7 +35,7 @@ def test_rms_embedding_silence_remains_zero_after_update() -> None:
     optimizer.zero_grad(set_to_none=True)
 
     silence = torch.full(
-        (2, 1, 32),
+        (2, 1, 8),
         -1.0,
     )
 
@@ -146,7 +145,6 @@ def test_generator_weight_norm_removal() -> None:
 
 def test_silence_is_exactly_neutral_after_optimizer_update() -> None:
     module = RMSEnvelopeEmbedding(
-        output_channels=32,
         hidden_channels=8,
         kernel_size=7,
         layer_scale_initial=1e-3,
@@ -154,12 +152,12 @@ def test_silence_is_exactly_neutral_after_optimizer_update() -> None:
     )
     optimizer = torch.optim.AdamW(module.parameters(), lr=1e-3)
 
-    active = torch.zeros(2, 1, 32)
+    active = torch.zeros(2, 1, 8)
     output, _ = module(active)
     output.square().mean().backward()
     optimizer.step()
 
-    silence = torch.full((2, 1, 32), -1.0)
+    silence = torch.full((2, 1, 8), -1.0)
     silence_output, _ = module(silence)
     torch.testing.assert_close(
         silence_output,
@@ -171,12 +169,11 @@ def test_silence_is_exactly_neutral_after_optimizer_update() -> None:
 
 def test_embedding_receives_gradients() -> None:
     module = RMSEnvelopeEmbedding(
-        output_channels=32,
         hidden_channels=8,
         kernel_size=7,
     )
     envelope = (
-        torch.rand(2, 1, 32) * 2.0 - 1.0
+        torch.rand(2, 1, 8) * 2.0 - 1.0
     ).requires_grad_()
     output, _ = module(envelope)
     output.square().mean().backward()
