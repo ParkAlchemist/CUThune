@@ -138,7 +138,7 @@ def test_vocoder_has_no_eca_when_disabled():
 
     config.eca.enabled = False
 
-    model = CQTUHiFiGANGenerator(cqt_bins=116, model_config=config)
+    model = CQTUHiFiGANGenerator(cqt_bins=116, bins_per_octave=12, model_config=config)
 
     assert not any(
         isinstance(module, ECABlock1d)
@@ -152,7 +152,7 @@ def test_vocoder_uses_eca_after_mrf():
     config.eca.enabled = True
     config.eca.kernel_size = 3
 
-    model = CQTUHiFiGANGenerator(cqt_bins=116, model_config=config)
+    model = CQTUHiFiGANGenerator(cqt_bins=116, bins_per_octave=12, model_config=config)
 
     eca_count = sum(
         isinstance(module, ECABlock1d)

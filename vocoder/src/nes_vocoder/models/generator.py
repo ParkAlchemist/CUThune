@@ -13,6 +13,7 @@ from shared.src.chiptune_shared.nn.blocks.featurewise_linear_modulation import B
 from vocoder.src.nes_vocoder.config.schema import (
     VocoderGeneratorModelConfig,
 )
+from vocoder.src.nes_vocoder.models.blocks.cqt_encoder import CQTEncoder
 
 from vocoder.src.nes_vocoder.models.blocks.residual import get_activation, remove_parametrized_weight_norm, ResBlock1D
 from vocoder.src.nes_vocoder.models.blocks.rms_embedding import RMSEnvelopeEmbeddingOutput, RMSEnvelopeEmbedding
@@ -41,6 +42,7 @@ class CQTUHiFiGANGenerator(nn.Module):
     def __init__(
             self,
             cqt_bins: int,
+            bins_per_octave: int,
             model_config: VocoderGeneratorModelConfig,
     ) -> None:
         super().__init__()
@@ -54,15 +56,36 @@ class CQTUHiFiGANGenerator(nn.Module):
                 "resblock_kernel_sizes and resblock_dilation_sizes must match."
             )
 
-        self.conv_pre = weight_norm(
-            nn.Conv1d(
-                cqt_bins,
-                model_config.upsample_initial_channel,
-                kernel_size=7,
-                stride=1,
-                padding=0,
+        if model_config.encoder.enabled:
+            self.encoder = CQTEncoder(
+                n_bins=cqt_bins,
+                bins_per_octave=bins_per_octave,
+                out_channels=model_config.upsample_initial_channel,
+                initial_channels=model_config.encoder.initial_channel,
+                max_channels=model_config.encoder.max_channels,
+                target_frequency_octaves=model_config.encoder.target_frequency_octaves,
+                output_frequency_slots=model_config.encoder.output_frequency_slots,
+                maximum_stages=model_config.encoder.maximum_stages,
+                channel_multiplier=model_config.encoder.channel_multiplier,
+                frequency_kernel_octaves=model_config.encoder.frequency_kernel_octaves,
+                maximum_frequency_kernel=model_config.encoder.maximum_frequency_kernel,
+                maximum_kernel_input_fraction=model_config.encoder.maximum_kernel_input_fraction,
+                minimum_frequency_kernel=model_config.encoder.minimum_frequency_kernel,
+                temporal_kernel_size=model_config.encoder.temporal_kernel_size,
+                output_temporal_kernel_size=model_config.encoder.output_temporal_kernel_size,
+                normalization=model_config.encoder.normalization,
+                cqt_floor_value=-1.0,
             )
-        )
+        else:
+            self.encoder = weight_norm(
+                nn.Conv1d(
+                    cqt_bins,
+                    model_config.upsample_initial_channel,
+                    kernel_size=7,
+                    stride=1,
+                    padding=0,
+                )
+            )
 
         self.rms_embedding = RMSEnvelopeEmbedding(
             hidden_channels=model_config.rms_embedding.hidden_channels,
@@ -254,8 +277,9 @@ class CQTUHiFiGANGenerator(nn.Module):
                 f"{cqt.shape[-1]} != {rms_envelope.shape[-1]}"
             )
 
-        cqt = F.pad(cqt, (3, 3), mode="constant", value=-1.0)
-        cqt_features = self.conv_pre(cqt)
+        if not self.config.encoder.enabled:
+            cqt = F.pad(cqt, (3, 3), mode="constant", value=-1.0)
+        cqt_features = self.encoder(cqt)
 
         rms_diagnostics = None
         film_diagnostics = []
@@ -308,6 +332,7 @@ class CQTUHiFiGANGenerator(nn.Module):
             diag = film(
                 features=x,
                 condition=rms_features,
+                activity=rms_activity,
                 return_diagnostics=return_diagnostics,
             ) if isinstance(film, BoundedTemporalFiLM1d) else x
 
@@ -349,7 +374,7 @@ class CQTUHiFiGANGenerator(nn.Module):
         rms_detached = rms_features.detach().float()
         cqt_detached = cqt_features.detach().float()
 
-        layer_scale = self.rms_layer_scale.detach().float()
+        layer_scale = self.rms_layer_scale.detach().float() if self.rms_layer_scale is not None else torch.Tensor(0.0)
 
         return RMSEnvelopeEmbeddingOutput(
             activity_mean=activity_detached.mean(),
@@ -363,7 +388,7 @@ class CQTUHiFiGANGenerator(nn.Module):
         )
 
     def remove_weight_norm(self) -> None:
-        remove_parametrized_weight_norm(self.conv_pre)
+        remove_parametrized_weight_norm(self.encoder)
 
         for up in self.ups:
             remove_parametrized_weight_norm(up)

@@ -8,7 +8,8 @@ from typing import Any
 import torch
 from torch.utils.data import DataLoader
 
-from vocoder.src.nes_vocoder.config.schema import VocoderExperimentConfig, VocoderWindowSamplingConfig
+from vocoder.src.nes_vocoder.config.schema import VocoderExperimentConfig, VocoderWindowSamplingConfig, \
+    VocoderAugmentationConfig
 from vocoder.src.nes_vocoder.data.dataset import build_vocoder_datasets
 
 
@@ -52,38 +53,32 @@ def build_vocoder_dataloaders(
 ) -> VocoderDataLoaders:
     sampling = (
         VocoderWindowSamplingConfig(
-            random_probability=(
-                config.data.sampling
-                .random_probability
-            ),
-            active_to_silent_probability=(
-                config.data.sampling
-                .active_to_silent_probability
-            ),
-            silent_to_active_probability=(
-                config.data.sampling
-                .silent_to_active_probability
-            ),
-            silence_rich_probability=(
-                config.data.sampling
-                .silence_rich_probability
-            ),
-            silence_rms_threshold=(
-                config.data.sampling
-                .silence_rms_threshold
-            ),
-            silence_rich_fraction=(
-                config.data.sampling
-                .silence_rich_fraction
-            ),
-            boundary_jitter_frames=(
-                config.data.sampling
-                .boundary_jitter_frames
-            ),
-            minimum_state_frames=(
-                config.data.sampling
-                .minimum_state_frames
-            ),
+            random_probability=config.data.sampling.random_probability,
+            active_to_silent_probability=config.data.sampling.active_to_silent_probability,
+            silent_to_active_probability=config.data.sampling.silent_to_active_probability,
+            silence_rich_probability=config.data.sampling.silence_rich_probability,
+            silence_rms_threshold=config.data.sampling.silence_rms_threshold,
+            silence_rich_fraction=config.data.sampling.silence_rich_fraction,
+            boundary_jitter_frames=config.data.sampling.boundary_jitter_frames,
+            minimum_state_frames=config.data.sampling.minimum_state_frames,
+        )
+    )
+
+    augmentation = (
+        VocoderAugmentationConfig(
+            enabled=config.data.augmentation.enabled,
+            gain_probability=config.data.augmentation.gain_probability,
+            gain_min_db=config.data.augmentation.gain_min_db,
+            gain_max_db=config.data.augmentation.gain_max_db,
+            gain_max_target_peak=config.data.augmentation.gain_max_target_peak,
+            cqt_noise_probability=config.data.augmentation.cqt_noise_probability,
+            white_noise_std=config.data.augmentation.white_noise_std,
+            correlated_noise_std=config.data.augmentation.correlated_noise_std,
+            correlated_frequency_scale=config.data.augmentation.correlated_frequency_scale,
+            correlated_temporal_scale=config.data.augmentation.correlated_temporal_scale,
+            silence_noise_floor=config.data.augmentation.silence_noise_floor,
+            rms_floor_db=config.data.augmentation.rms_floor_db,
+            rms_eps=config.data.augmentation.rms_eps,
         )
     )
 
@@ -121,6 +116,7 @@ def build_vocoder_dataloaders(
             config.data.cache_waveforms
         ),
         sampling=sampling,
+        augmentation=augmentation,
         split_manifest_path=(
             split_manifest_path
         ),

@@ -9,6 +9,7 @@ from vocoder.src.nes_vocoder.models.generator import (
 def test_vocoder_generator_shape_32_frames_leaky_relu():
     model = CQTUHiFiGANGenerator(
         96,
+        12,
         VocoderGeneratorModelConfig(
             upsample_initial_channel=128,
             upsample_rates=(8, 8, 4, 2),
@@ -28,6 +29,7 @@ def test_vocoder_generator_shape_32_frames_leaky_relu():
 def test_vocoder_generator_shape_32_frames_snake_beta():
     model = CQTUHiFiGANGenerator(
         96,
+        12,
         VocoderGeneratorModelConfig(
             upsample_initial_channel=128,
             upsample_rates=(8, 8, 4, 2),
@@ -47,6 +49,7 @@ def test_vocoder_generator_shape_32_frames_snake_beta():
 def test_vocoder_generator_accepts_4d_cqt():
     model = CQTUHiFiGANGenerator(
         96,
+        12,
         VocoderGeneratorModelConfig(
             upsample_initial_channel=128,
         )

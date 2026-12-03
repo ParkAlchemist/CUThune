@@ -68,7 +68,7 @@ def test_high_resolution_adapted_generator_shape():
     )
 
     model_config = build_generator_config(experiment)
-    model = CQTUHiFiGANGenerator(experiment.data.cqt_bins, model_config)
+    model = CQTUHiFiGANGenerator(experiment.data.cqt_bins, experiment.data.bins_per_octave, model_config)
 
     cqt = torch.randn(1, 216, 8)
     rms = torch.randn(1, 1, 8)

@@ -170,6 +170,11 @@ def build_cqt_consistency_loss_config(
             fmin=data.fmin,
             number_of_bins=data.cqt_bins,
             bins_per_octave=data.bins_per_octave,
+            filter_scale=source.analysis.filter_scale,
+            norm=source.analysis.norm,
+            window=source.analysis.window,
+            center=source.analysis.center,
+            pad_mode=source.analysis.pad_mode,
         )
     )
 

@@ -16,7 +16,7 @@ from torch.utils.data import Dataset
 
 from shared.src.chiptune_shared.cqt.cache import discover_cache_records
 from shared.src.chiptune_shared.cqt.features import load_audio
-from vocoder.src.nes_vocoder.config.schema import VocoderWindowSamplingConfig
+from vocoder.src.nes_vocoder.config.schema import VocoderWindowSamplingConfig, VocoderAugmentationConfig
 
 EXPECTED_CACHE_VERSION = 4
 
@@ -28,6 +28,25 @@ class WindowCandidates:
     silent_to_active: torch.Tensor
     # Actual valid window starts.
     silence_rich_starts: torch.Tensor
+
+
+@dataclass(frozen=True)
+class AugmentationResult:
+    cqt: torch.Tensor
+    linear_rms: torch.Tensor
+    normalized_rms: torch.Tensor
+    audio: torch.Tensor
+
+    gain_applied: bool
+    requested_gain_db: float
+    applied_gain_db: float
+    gain_was_limited: bool
+
+    cqt_noise_applied: bool
+    white_noise_std: float
+    correlated_noise_std: float
+    cqt_noise_rms: float
+    cqt_noise_max_abs: float
 
 
 class TensorLRUCache:
@@ -280,6 +299,294 @@ def load_processed_waveform(
     return torch.from_numpy(waveform)
 
 
+def linear_rms_to_normalized(
+    rms: torch.Tensor,
+    *,
+    floor_db: float,
+    eps: float,
+) -> torch.Tensor:
+    if floor_db >= 0.0:
+        raise ValueError(
+            "floor_db must be negative."
+        )
+
+    if eps <= 0.0:
+        raise ValueError(
+            "eps must be positive."
+        )
+
+    if not bool(torch.isfinite(rms).all()):
+        raise ValueError(
+            "RMS tensor contains non-finite "
+            "values."
+        )
+
+    rms_db = 20.0 * torch.log10(rms.clamp_min(eps))
+
+    rms_db = rms_db.clamp(min=floor_db, max=0.0)
+
+    normalized = 2.0 * ((rms_db - floor_db) / -floor_db) - 1.0
+
+    return normalized.clamp(-1.0,1.0)
+
+
+def normalized_rms_to_activity(
+    normalized_rms: torch.Tensor,
+) -> torch.Tensor:
+    return ((normalized_rms + 1.0) * 0.5).clamp(0.0,1.0)
+
+
+def apply_gain_jitter(
+    *,
+    audio: torch.Tensor,
+    linear_rms: torch.Tensor,
+    normalized_rms: torch.Tensor,
+    config: VocoderAugmentationConfig,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float, bool]:
+    requested_gain_db = float(
+        torch.empty((), dtype=torch.float32).uniform_(config.gain_min_db, config.gain_max_db,).item()
+    )
+
+    current_peak = float(audio.detach().float().abs().amax().item())
+
+    applied_gain_db = requested_gain_db
+
+    gain_was_limited = False
+
+    if current_peak > 1e-8:
+        maximum_gain = config.gain_max_target_peak / current_peak
+
+        maximum_gain_db = 20.0 * math.log10(maximum_gain)
+
+        if applied_gain_db > maximum_gain_db:
+            applied_gain_db = maximum_gain_db
+
+            gain_was_limited = True
+
+    gain = 10.0 ** (applied_gain_db / 20.0)
+
+    augmented_audio = audio * gain
+
+    augmented_linear_rms = linear_rms * gain
+
+    augmented_normalized_rms = linear_rms_to_normalized(
+        augmented_linear_rms,
+        floor_db=config.rms_floor_db,
+        eps=config.rms_eps,
+    )
+
+    if not bool(torch.isfinite(augmented_audio).all()):
+        raise FloatingPointError(
+            "Gain augmentation produced "
+            "non-finite audio."
+        )
+
+    return (
+        augmented_audio,
+        augmented_linear_rms,
+        augmented_normalized_rms,
+        requested_gain_db,
+        applied_gain_db,
+        gain_was_limited,
+    )
+
+
+def generate_correlated_cqt_noise(
+    *,
+    frequency_bins: int,
+    frames: int,
+    frequency_scale: int,
+    temporal_scale: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    if frequency_bins <= 0:
+        raise ValueError(
+            "frequency_bins must be positive."
+        )
+
+    if frames <= 0:
+        raise ValueError(
+            "frames must be positive."
+        )
+
+    coarse_frequency_bins = max(
+        1,
+        math.ceil(frequency_bins / frequency_scale),
+    )
+
+    coarse_frames = max(
+        1,
+        math.ceil(frames / temporal_scale),
+    )
+
+    coarse_noise = torch.randn(
+        1,
+        1,
+        coarse_frequency_bins,
+        coarse_frames,
+        dtype=torch.float32,
+        device=device,
+    )
+
+    noise = F.interpolate(
+        coarse_noise,
+        size=(frequency_bins,frames),
+        mode="bilinear",
+        align_corners=False,
+    )[0, 0]
+
+    # Normalize after interpolation so the configured standard
+    # deviation has a consistent interpretation.
+    noise = noise / noise.std(unbiased=False).clamp_min(1e-8)
+
+    return noise.to(dtype=dtype)
+
+
+def apply_cqt_noise(
+    *,
+    cqt: torch.Tensor,
+    normalized_rms: torch.Tensor,
+    config: VocoderAugmentationConfig,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+]:
+    if cqt.ndim != 2:
+        raise ValueError(
+            "Expected CQT segment [F,T], "
+            f"got {tuple(cqt.shape)}."
+        )
+
+    if normalized_rms.ndim != 2 or normalized_rms.shape[0] != 1:
+        raise ValueError(
+            "Expected normalized RMS [1,T], "
+            f"got {tuple(normalized_rms.shape)}."
+        )
+
+    if cqt.shape[-1] != normalized_rms.shape[-1]:
+        raise ValueError(
+            "CQT and RMS frame counts differ "
+            "during augmentation."
+        )
+
+    noise = torch.zeros_like(cqt)
+
+    if config.white_noise_std > 0.0:
+        white_noise = torch.randn_like(cqt)
+
+        noise = noise + config.white_noise_std * white_noise
+
+    if config.correlated_noise_std > 0.0:
+        correlated_noise = generate_correlated_cqt_noise(
+            frequency_bins=int(cqt.shape[-2]),
+            frames=int(cqt.shape[-1]),
+            frequency_scale=config.correlated_frequency_scale,
+            temporal_scale=config.correlated_temporal_scale,
+            dtype=cqt.dtype,
+            device=cqt.device,
+        )
+
+        noise = noise + config.correlated_noise_std * correlated_noise
+
+    activity = normalized_rms_to_activity(normalized_rms)
+
+    noise_gate = config.silence_noise_floor + (1.0 - config.silence_noise_floor) * activity
+
+    # [F,T] multiplied by [1,T].
+    effective_noise = noise * noise_gate
+
+    augmented_cqt = (cqt + effective_noise).clamp(-1.0,1.0)
+
+    # Clipping means the actual perturbation may be smaller than
+    # the proposed noise near the normalized range boundaries.
+    applied_noise = augmented_cqt - cqt
+
+    if not bool(torch.isfinite(augmented_cqt).all()):
+        raise FloatingPointError(
+            "CQT augmentation produced "
+            "non-finite values."
+        )
+
+    return (
+        augmented_cqt,
+        applied_noise,
+    )
+
+
+def augment_vocoder_segment(
+    *,
+    cqt: torch.Tensor,
+    linear_rms: torch.Tensor,
+    normalized_rms: torch.Tensor,
+    audio: torch.Tensor,
+    config: VocoderAugmentationConfig,
+) -> AugmentationResult:
+    config.validate()
+
+    # Avoid mutating cached or sliced tensors.
+    cqt = cqt.clone()
+    linear_rms = linear_rms.clone()
+    normalized_rms = normalized_rms.clone()
+    audio = audio.clone()
+
+    gain_applied = False
+    requested_gain_db = 0.0
+    applied_gain_db = 0.0
+    gain_was_limited = False
+
+    if config.gain_probability > 0.0 and float(torch.rand(()).item()) < config.gain_probability:
+        (
+            audio,
+            linear_rms,
+            normalized_rms,
+            requested_gain_db,
+            applied_gain_db,
+            gain_was_limited,
+        ) = apply_gain_jitter(
+            audio=audio,
+            linear_rms=linear_rms,
+            normalized_rms=normalized_rms,
+            config=config,
+        )
+
+        gain_applied = True
+
+    cqt_noise_applied = False
+    applied_noise = torch.zeros_like(cqt)
+
+    if config.cqt_noise_probability > 0.0 and float(torch.rand(()).item()) < config.cqt_noise_probability:
+        cqt, applied_noise = apply_cqt_noise(
+            cqt=cqt,
+            normalized_rms=normalized_rms,
+            config=config,
+        )
+
+        cqt_noise_applied = True
+
+    applied_noise_float = applied_noise.detach().float()
+
+    cqt_noise_rms = float(torch.sqrt(applied_noise_float.square().mean() + 1e-12).item())
+
+    cqt_noise_max_abs = float(applied_noise_float.abs().amax().item())
+
+    return AugmentationResult(
+        cqt=cqt,
+        linear_rms=linear_rms,
+        normalized_rms=normalized_rms,
+        audio=audio,
+        gain_applied=gain_applied,
+        requested_gain_db=requested_gain_db,
+        applied_gain_db=applied_gain_db,
+        gain_was_limited=gain_was_limited,
+        cqt_noise_applied=cqt_noise_applied,
+        white_noise_std=config.white_noise_std if cqt_noise_applied else 0.0,
+        correlated_noise_std=config.correlated_noise_std if cqt_noise_applied else 0.0,
+        cqt_noise_rms=cqt_noise_rms,
+        cqt_noise_max_abs=cqt_noise_max_abs,
+    )
+
+
 class CQTVocoderDataset(Dataset):
     def __init__(
         self,
@@ -295,6 +602,7 @@ class CQTVocoderDataset(Dataset):
         cache_waveforms: int = 4,
         cache_candidates: int = 256,
         sampling: VocoderWindowSamplingConfig | None = None,
+        augmentation: VocoderAugmentationConfig | None = None,
         split_manifest_path: Path | None = None,
     ) -> None:
         if split not in {"train", "validation"}:
@@ -314,7 +622,16 @@ class CQTVocoderDataset(Dataset):
         self.segment_samples = self.segment_frames * self.hop_length
         self.windows_per_track = max(1, int(windows_per_track))
         self.sampling = sampling or VocoderWindowSamplingConfig()
+        self.augmentation = augmentation or VocoderAugmentationConfig()
+
         self.sampling.validate()
+        self.augmentation.validate()
+
+        if self.split != "train" and self.augmentation.enabled:
+            raise ValueError(
+                "Data augmentation may only be "
+                "enabled for the training split."
+            )
 
         all_records = discover_cache_records(self.chip_cache_root)
         train_records, validation_records = split_cache_records(
@@ -375,6 +692,23 @@ class CQTVocoderDataset(Dataset):
         if not storage.get("store_normalized_frame_rms", False):
             raise RuntimeError(
                 "Cache manifest says normalized frame RMS is unavailable."
+            )
+
+        cache_rms_floor_db = float(storage.get("frame_rms_floor_db", float("nan"),))
+
+        if not math.isfinite(cache_rms_floor_db):
+            raise RuntimeError(
+                "Cache manifest lacks a valid "
+                "frame_rms_floor_db."
+            )
+
+        if not math.isclose(cache_rms_floor_db, self.augmentation.rms_floor_db, rel_tol=0.0, abs_tol=1e-6):
+            raise RuntimeError(
+                "Augmentation RMS floor disagrees "
+                "with the cache manifest: "
+                f"augmentation="
+                f"{self.augmentation.rms_floor_db}, "
+                f"cache={cache_rms_floor_db}."
             )
 
     def __getitem__(self, index: int) -> dict[str, Any]:
@@ -447,11 +781,49 @@ class CQTVocoderDataset(Dataset):
             padding_value=0.0,
         ).unsqueeze(0)
 
+        augmentation_result: (AugmentationResult | None) = None
+
+        if self.split == "train" and self.augmentation.enabled:
+            augmentation_result = (
+                augment_vocoder_segment(
+                    cqt=cqt_segment,
+                    linear_rms=rms_segment,
+                    normalized_rms=normalized_rms_segment,
+                    audio=audio_segment,
+                    config=self.augmentation,
+                )
+            )
+
+            cqt_segment = augmentation_result.cqt
+            rms_segment = augmentation_result.linear_rms
+            normalized_rms_segment = augmentation_result.normalized_rms
+            audio_segment = augmentation_result.audio
+
         silence_fraction = float(
             (rms_segment < self.sampling.silence_rms_threshold)
             .float()
             .mean()
+            .item()
         )
+
+        if augmentation_result is None:
+            gain_applied = False
+            requested_gain_db = 0.0
+            applied_gain_db = 0.0
+            gain_was_limited = False
+
+            cqt_noise_applied = False
+            cqt_noise_rms = 0.0
+            cqt_noise_max_abs = 0.0
+        else:
+            gain_applied = augmentation_result.gain_applied
+            requested_gain_db = augmentation_result.requested_gain_db
+            applied_gain_db = augmentation_result.applied_gain_db
+            gain_was_limited = augmentation_result.gain_was_limited
+
+            cqt_noise_applied = augmentation_result.cqt_noise_applied
+            cqt_noise_rms = augmentation_result.cqt_noise_rms
+            cqt_noise_max_abs = augmentation_result.cqt_noise_max_abs
 
         return {
             "cqt": cqt_segment,
@@ -470,6 +842,15 @@ class CQTVocoderDataset(Dataset):
             "frame_end": end_frame,
             "sample_start": start_sample,
             "sample_end": end_sample,
+
+            "augmentation_enabled": bool(self.split == "train" and self.augmentation.enabled),
+            "augmentation_gain_applied": float(gain_applied),
+            "augmentation_requested_gain_db": float(requested_gain_db),
+            "augmentation_applied_gain_db": float(applied_gain_db),
+            "augmentation_gain_limited": float(gain_was_limited),
+            "augmentation_cqt_noise_applied": float(cqt_noise_applied),
+            "augmentation_cqt_noise_rms": float(cqt_noise_rms),
+            "augmentation_cqt_noise_max_abs": float(cqt_noise_max_abs),
         }
 
     def _load_payload(self, record_index: int) -> tuple[dict[str, Any], Path]:
@@ -691,6 +1072,7 @@ def build_vocoder_datasets(
     split_seed: int,
     cache_waveforms: int,
     sampling: VocoderWindowSamplingConfig,
+    augmentation: VocoderAugmentationConfig,
     split_manifest_path: Path | None = None,
 ) -> tuple[CQTVocoderDataset, CQTVocoderDataset]:
     train_dataset = CQTVocoderDataset(
@@ -704,6 +1086,7 @@ def build_vocoder_datasets(
         windows_per_track=train_windows_per_track,
         cache_waveforms=cache_waveforms,
         sampling=sampling,
+        augmentation=augmentation,
         split_manifest_path=split_manifest_path,
     )
 
@@ -718,6 +1101,10 @@ def build_vocoder_datasets(
         windows_per_track=validation_windows_per_track,
         cache_waveforms=max(2, cache_waveforms // 2),
         sampling=sampling,
+        augmentation=VocoderAugmentationConfig(
+            enabled=False,
+            rms_floor_db=augmentation.rms_floor_db,
+        ),
     )
 
     train_ids = {stable_split_key(record) for record in train_dataset.records}

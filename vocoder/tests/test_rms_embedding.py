@@ -71,6 +71,7 @@ def test_generator_output_length_matches_hop() -> None:
 
     generator = CQTUHiFiGANGenerator(
         cqt_bins=116,
+        bins_per_octave=12,
         model_config=VocoderGeneratorModelConfig()
     )
 
@@ -103,6 +104,7 @@ def test_generator_diagnostic_path_preserves_audio() -> None:
 
     generator = CQTUHiFiGANGenerator(
         cqt_bins=116,
+        bins_per_octave=12,
         model_config=VocoderGeneratorModelConfig()
     )
 
@@ -130,6 +132,7 @@ def test_generator_diagnostic_path_preserves_audio() -> None:
 def test_generator_weight_norm_removal() -> None:
     generator = CQTUHiFiGANGenerator(
         cqt_bins=116,
+        bins_per_octave=12,
         model_config=VocoderGeneratorModelConfig()
     )
 

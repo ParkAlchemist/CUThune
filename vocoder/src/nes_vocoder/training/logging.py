@@ -698,6 +698,70 @@ def film_metrics(
     return metrics
 
 
+def augmentation_metrics(
+    microbatches: Sequence[dict[str, Any]],
+) -> dict[str, float]:
+    total_samples = 0
+
+    gain_applied_sum = 0.0
+    gain_limited_sum = 0.0
+    requested_gain_db_sum = 0.0
+    applied_gain_db_sum = 0.0
+
+    noise_applied_sum = 0.0
+    noise_rms_sum = 0.0
+    noise_max_abs = 0.0
+
+    for batch in microbatches:
+        gain_applied = torch.as_tensor(batch["augmentation_gain_applied"], dtype=torch.float32).reshape(-1)
+
+        batch_size = int(gain_applied.numel())
+
+        total_samples += batch_size
+
+        gain_applied_sum += float(gain_applied.sum().item())
+
+        gain_limited_sum += float(torch.as_tensor(batch["augmentation_gain_limited"],
+                                                  dtype=torch.float32,).sum().item())
+
+        requested_gain_db_sum += float(torch.as_tensor(batch["augmentation_requested_gain_db"],
+                                                       dtype=torch.float32).sum().item())
+
+        applied_gain_db_sum += float(torch.as_tensor(batch["augmentation_applied_gain_db"],
+                                                     dtype=torch.float32).sum().item())
+
+        noise_applied = torch.as_tensor(batch["augmentation_cqt_noise_applied"],
+                                        dtype=torch.float32).reshape(-1)
+
+        noise_applied_sum += float(noise_applied.sum().item())
+
+        noise_rms_values = torch.as_tensor(batch["augmentation_cqt_noise_rms"],
+                                           dtype=torch.float32).reshape(-1)
+
+        noise_rms_sum += float(noise_rms_values.sum().item())
+
+        noise_max_abs = max(
+            noise_max_abs,
+            float(torch.as_tensor(batch["augmentation_cqt_noise_max_abs"],
+                                  dtype=torch.float32,).max().item()),
+        )
+
+    if total_samples == 0:
+        return {}
+
+    denominator = float(total_samples)
+
+    return {
+        "augmentation/gain_applied_fraction": gain_applied_sum / denominator,
+        "augmentation/gain_limited_fraction": gain_limited_sum / denominator,
+        "augmentation/requested_gain_db_mean": requested_gain_db_sum / denominator,
+        "augmentation/applied_gain_db_mean": applied_gain_db_sum / denominator,
+        "augmentation/cqt_noise_applied_fraction": noise_applied_sum / denominator,
+        "augmentation/cqt_noise_rms_mean": noise_rms_sum / denominator,
+        "augmentation/cqt_noise_max_abs": noise_max_abs,
+    }
+
+
 def collect_generator_output_parameter_metrics(
     generator: nn.Module,
 ) -> dict[str, float]:

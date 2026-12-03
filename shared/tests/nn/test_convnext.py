@@ -162,6 +162,7 @@ def test_vocoder_has_context_trunk_1d() -> None:
 
     model = CQTUHiFiGANGenerator(
         cqt_bins=116,
+        bins_per_octave=12,
         model_config=config
     )
 
@@ -176,6 +177,7 @@ def test_vocoder_does_not_have_context_trunk_1d() -> None:
 
     model = CQTUHiFiGANGenerator(
         cqt_bins=116,
+        bins_per_octave=12,
         model_config=config
     )
 
@@ -421,6 +423,7 @@ def test_generator_with_multi_kernel_context_1d(small_generator_config) -> None:
 
     generator = CQTUHiFiGANGenerator(
         cqt_bins=116,
+        bins_per_octave=12,
         model_config=config,
     )
 
@@ -486,6 +489,7 @@ def test_multi_kernel_context_1d_generator_runs_on_cuda(small_generator_config) 
 
     generator = CQTUHiFiGANGenerator(
         cqt_bins=116,
+        bins_per_octave=12,
         model_config=config,
     ).to(device)
 

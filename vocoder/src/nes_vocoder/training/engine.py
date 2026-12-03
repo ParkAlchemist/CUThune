@@ -13,7 +13,7 @@ from vocoder.src.nes_vocoder.training.checkpointing import save_checkpoint, prun
 from vocoder.src.nes_vocoder.training.context import TrainingComponents, TrainingState
 from vocoder.src.nes_vocoder.training.logging import (
     collect_context_parameter_metrics,
-    write_status, collect_generator_output_parameter_metrics, sampling_metrics, )
+    write_status, collect_generator_output_parameter_metrics, sampling_metrics, augmentation_metrics, )
 from vocoder.src.nes_vocoder.training.metrics import split_logging_metrics, log_interval_maxima
 from vocoder.src.nes_vocoder.training.preview import export_preview_wavs
 from vocoder.src.nes_vocoder.training.runtime import derive_training_seed, set_seed
@@ -300,6 +300,12 @@ def run_epoch(
 
             step_metrics.update(
                 sampling_metrics(
+                    microbatches
+                )
+            )
+
+            step_metrics.update(
+                augmentation_metrics(
                     microbatches
                 )
             )

@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Literal
 
+from vocoder.src.nes_vocoder.models.blocks.cqt_encoder import EncoderNormalization
 
 NormType = Literal["weight",  "spectral", "none"]
 ActivationType = Literal["leaky_relu", "snake_beta"]
@@ -344,6 +345,104 @@ class VocoderWindowSamplingConfig:
             raise ValueError("minimum_state_frames must be positive.")
 
 
+@dataclass(frozen=True)
+class VocoderAugmentationConfig:
+    enabled: bool = False
+
+    gain_probability: float = 0.50
+    gain_min_db: float = -6.0
+    gain_max_db: float = 0.0
+    gain_max_target_peak: float = 0.95
+
+    cqt_noise_probability: float = 0.30
+
+    white_noise_std: float = 0.01
+    correlated_noise_std: float = 0.02
+
+    correlated_frequency_scale: int = 4
+    correlated_temporal_scale: int = 8
+
+    silence_noise_floor: float = 0.10
+
+    rms_floor_db: float = -80.0
+    rms_eps: float = 1e-8
+
+    def validate(self) -> None:
+        for name, probability in (
+            ("gain_probability", self.gain_probability),
+            ("cqt_noise_probability", self.cqt_noise_probability),
+        ):
+            if not 0.0 <= probability <= 1.0:
+                raise ValueError(
+                    f"{name} must lie in [0,1], "
+                    f"got {probability}."
+                )
+
+        if self.gain_min_db > self.gain_max_db:
+            raise ValueError(
+                "gain_min_db must be no greater "
+                "than gain_max_db, got "
+                f"{self.gain_min_db} and "
+                f"{self.gain_max_db}."
+            )
+
+        if not math.isfinite(self.gain_min_db):
+            raise ValueError(
+                "gain_min_db must be finite."
+            )
+
+        if not math.isfinite(self.gain_max_db):
+            raise ValueError(
+                "gain_max_db must be finite."
+            )
+
+        if self.gain_max_target_peak <= 0.0:
+            raise ValueError(
+                "gain_max_target_peak must be "
+                "positive."
+            )
+
+        if self.white_noise_std < 0.0:
+            raise ValueError(
+                "white_noise_std must be "
+                "non-negative."
+            )
+
+        if self.correlated_noise_std < 0.0:
+            raise ValueError(
+                "correlated_noise_std must be "
+                "non-negative."
+            )
+
+        if self.correlated_frequency_scale <= 0:
+            raise ValueError(
+                "correlated_frequency_scale must "
+                "be positive."
+            )
+
+        if self.correlated_temporal_scale <= 0:
+            raise ValueError(
+                "correlated_temporal_scale must "
+                "be positive."
+            )
+
+        if not 0.0 <= self.silence_noise_floor <= 1.0:
+            raise ValueError(
+                "silence_noise_floor must lie "
+                "in [0,1]."
+            )
+
+        if self.rms_floor_db >= 0.0:
+            raise ValueError(
+                "rms_floor_db must be negative."
+            )
+
+        if self.rms_eps <= 0.0:
+            raise ValueError(
+                "rms_eps must be positive."
+            )
+
+
 @dataclass
 class VocoderDataConfig:
     chip_cache_root: str = ""
@@ -374,6 +473,7 @@ class VocoderDataConfig:
     cache_candidates: int = 256
 
     sampling: VocoderWindowSamplingConfig = field(default_factory=VocoderWindowSamplingConfig)
+    augmentation: VocoderAugmentationConfig = field(default_factory=VocoderAugmentationConfig)
 
 
 @dataclass
@@ -467,6 +567,24 @@ class FiLMConfig:
     shift_bounds: tuple[float, ...] = (0.040, 0.025, 0.015, 0.005)
 
 
+@dataclass(frozen=True)
+class EncoderConfig:
+    enabled: bool = True
+    out_channel: int = 256
+    initial_channel: int = 32
+    max_channels: int = 128
+    target_frequency_octaves: float = 1.0
+    output_frequency_slots: int = 12
+    maximum_stages: int = 6
+    channel_multiplier: float = 2.0
+    frequency_kernel_octaves: float = 0.5
+    maximum_frequency_kernel: int = 17
+    maximum_kernel_input_fraction: float = 0.75
+    minimum_frequency_kernel: int = 3
+    temporal_kernel_size: int = 3
+    output_temporal_kernel_size: int = 3
+    normalization: EncoderNormalization = "none"
+
 
 @dataclass
 class VocoderGeneratorModelConfig:
@@ -493,6 +611,7 @@ class VocoderGeneratorModelConfig:
     context: ContextTrunkConfig = field(default_factory=ContextTrunkConfig)
     rms_embedding: RMSEmbeddingConfig = field(default_factory=RMSEmbeddingConfig)
     decoder_film: FiLMConfig = field(default_factory=FiLMConfig)
+    encoder: EncoderConfig = field(default_factory=EncoderConfig)
 
 
 @dataclass

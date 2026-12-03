@@ -145,6 +145,7 @@ class BoundedTemporalFiLM1d(
         self,
         features: torch.Tensor,
         condition: torch.Tensor,
+        activity: torch.Tensor,
         *,
         return_diagnostics: bool = False,
     ) -> torch.Tensor | BoundedFiLMOutput:
@@ -190,6 +191,34 @@ class BoundedTemporalFiLM1d(
                 align_corners=False,
             ).to(dtype=features.dtype)
 
+        if activity.ndim != 3:
+            raise ValueError(
+                "Expected activity [B,1,T], "
+                f"got {tuple(activity.shape)}."
+            )
+
+        if activity.shape[1] != 1:
+            raise ValueError(
+                "Expected one activity channel, "
+                f"got {activity.shape[1]}."
+            )
+
+        if activity.shape[0] != features.shape[0]:
+            raise ValueError(
+                "Feature and activity batch sizes "
+                "differ."
+            )
+
+        if activity.shape[-1] != features.shape[-1]:
+            activity = F.interpolate(
+                activity.float(),
+                size=features.shape[-1],
+                mode="linear",
+                align_corners=False,
+            ).to(dtype=features.dtype)
+
+        activity = activity.clamp(min=0.0, max=1.0)
+
         encoded = self.condition_encoder(condition)
 
         parameters = self.parameter_projection(encoded)
@@ -206,6 +235,7 @@ class BoundedTemporalFiLM1d(
 
         if raw_shift is not None:
             shift = self.shift_bound * torch.tanh(raw_shift)
+            shift = shift * activity
 
             output = scale * features + shift
         else:

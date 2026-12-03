@@ -124,6 +124,7 @@ def build_training_components(
 
     generator = CQTUHiFiGANGenerator(
         config.data.cqt_bins,
+        config.data.bins_per_octave,
         config.generator,
     ).to(device)
 
