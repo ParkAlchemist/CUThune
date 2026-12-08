@@ -17,9 +17,6 @@ class RMSEnvelopeEmbeddingOutput:
 
     to_cqt_ratio: torch.Tensor
 
-    layer_scale_mean_abs: torch.Tensor
-    layer_scale_max_abs: torch.Tensor
-
 
 class RMSEnvelopeEmbedding(nn.Module):
     def __init__(

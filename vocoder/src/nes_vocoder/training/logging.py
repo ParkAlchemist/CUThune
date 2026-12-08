@@ -658,12 +658,6 @@ def rms_embedding_metrics(
             "rms_embedding/to_cqt_ratio": float(
                 rms_diag.to_cqt_ratio.detach().cpu()
             ),
-            "rms_embedding/layer_scale_mean_abs": float(
-                rms_diag.layer_scale_mean_abs.detach().cpu()
-            ),
-            "rms_embedding/layer_scale_max_abs": float(
-                rms_diag.layer_scale_max_abs.detach().cpu()
-            ),
         })
 
     return metrics
@@ -685,10 +679,10 @@ def film_metrics(
                         film.scale_delta_max_abs.detach().cpu()
                     ),
                     f"{prefix}/shift_mean": float(
-                        film.shift_mean.detach().cpu()
+                        film.shift_mean.detach().cpu() if film.shift_mean is not None else 0.0
                     ),
                     f"{prefix}/shift_max_abs": float(
-                        film.shift_max_abs.detach().cpu()
+                        film.shift_max_abs.detach().cpu() if film.shift_max_abs is not None else 0.0
                     ),
                     f"{prefix}/modulation_ratio": float(
                         film.modulation_ratio.detach().cpu()
