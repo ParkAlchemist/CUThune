@@ -761,6 +761,11 @@ class CQTEncoder(nn.Module):
             bias=False,
         )
 
+        self.frequency_norm = nn.GroupNorm(
+            num_groups=1,
+            num_channels=out_channels,
+        ) if normalization == "channel_layer_norm" else nn.Identity()
+
         self.output_activation = nn.SiLU()
 
         self.temporal_projection = nn.Conv1d(
@@ -896,6 +901,7 @@ class CQTEncoder(nn.Module):
         x = x.reshape(batch, channels * self.output_frequency_slots, input_frames)
 
         x = self.frequency_projection(x)
+        x = self.frequency_norm(x)
         x = self.output_activation(x)
 
         # This is now a latent feature tensor, so zero padding is

@@ -27,6 +27,47 @@ class GeneratorForwardOutput:
     decoder_film: list[BoundedFiLMOutput | None] | None = None
 
 
+class EncoderFeatureFusion(nn.Module):
+    def __init__(
+            self,
+            cqt_channels: int,
+            rms_channels: int,
+            out_channels: int,
+    ) -> None:
+        super().__init__()
+
+        self.cqt_norm = nn.GroupNorm(num_groups=1, num_channels=cqt_channels, eps=1e-5)
+        self.rms_norm = nn.GroupNorm(num_groups=1, num_channels=rms_channels, eps=1e-4)
+
+        self.fusion_proj = nn.Conv1d(
+            in_channels=cqt_channels + rms_channels,
+            out_channels=out_channels,
+            kernel_size=1,
+            bias=True,
+        )
+
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.kaiming_normal_(
+            self.fusion_proj.weight,
+            mode="fan_in",
+            nonlinearity="linear",
+        )
+        nn.init.zeros_(self.fusion_proj.bias)
+
+    def forward(
+            self,
+            cqt_embedding: torch.Tensor,
+            rms_embedding: torch.Tensor,
+    ) -> torch.Tensor:
+        cqt_normed = self.cqt_norm(cqt_embedding)
+        rms_normed = self.rms_norm(rms_embedding)
+
+        fused = torch.cat([cqt_normed, rms_normed], dim=1)
+        return self.fusion_proj(fused)
+
+
 class CQTUHiFiGANGenerator(nn.Module):
     """
     Lightweight CQT-conditioned HiFi-GAN-style generator.
@@ -92,22 +133,13 @@ class CQTUHiFiGANGenerator(nn.Module):
             kernel_size=model_config.rms_embedding.kernel_size,
             layer_scale_initial=model_config.rms_embedding.layer_scale_initial,
             remap_to_activity=model_config.rms_embedding.remap_to_activity,
-        ) if model_config.rms_embedding.enabled else None
+        )
 
-        self.rms_layer_scale = nn.Parameter(
-            torch.full(
-                (model_config.upsample_initial_channel,),
-                fill_value=model_config.rms_embedding.layer_scale_initial,
-                dtype=torch.float32,
-            )
-        ) if model_config.rms_embedding.enabled else None
-
-        self.rms_context_projection = nn.Conv1d(
-            in_channels=model_config.rms_embedding.hidden_channels,
+        self.feature_fusion = EncoderFeatureFusion(
+            cqt_channels=model_config.upsample_initial_channel,
+            rms_channels=model_config.rms_embedding.hidden_channels,
             out_channels=model_config.upsample_initial_channel,
-            kernel_size=1,
-            bias=False,
-        ) if model_config.rms_embedding.enabled else None
+        ) if model_config.rms_embedding.stem_embedding else None
 
         context_config = model_config.context
 
@@ -284,26 +316,15 @@ class CQTUHiFiGANGenerator(nn.Module):
         rms_diagnostics = None
         film_diagnostics = []
 
-        if self.config.rms_embedding.enabled:
-            rms_features, rms_activity = self.rms_embedding(rms_envelope)
+        rms_features, rms_activity = self.rms_embedding(rms_envelope)
 
-            rms_context = self.rms_context_projection(rms_features) * self.rms_layer_scale[None, :, None]
-
-            if cqt_features.shape != rms_context.shape:
-                raise RuntimeError(
-                    "CQT and RMS embeddings have "
-                    "different shapes: "
-                    f"{tuple(cqt_features.shape)} "
-                    f"versus "
-                    f"{tuple(rms_context.shape)}."
-                )
-
-            x = cqt_features + rms_context
+        if self.config.rms_embedding.stem_embedding:
+            x = self.feature_fusion(cqt_features, rms_features)
 
             if return_diagnostics:
                 rms_diagnostics = self._rms_diagnostics(
                     activity=rms_activity,
-                    rms_features=rms_context,
+                    rms_features=rms_features,
                     cqt_features=cqt_features,
                 )
         else:
@@ -374,8 +395,6 @@ class CQTUHiFiGANGenerator(nn.Module):
         rms_detached = rms_features.detach().float()
         cqt_detached = cqt_features.detach().float()
 
-        layer_scale = self.rms_layer_scale.detach().float() if self.rms_layer_scale is not None else torch.Tensor(0.0)
-
         return RMSEnvelopeEmbeddingOutput(
             activity_mean=activity_detached.mean(),
             silence_fraction=(activity_detached <= 0.369).float().mean(),
@@ -383,8 +402,6 @@ class CQTUHiFiGANGenerator(nn.Module):
             embedding_rms=torch.sqrt(rms_detached.square().mean() + 1e-8),
             embedding_max_abs=rms_detached.abs().amax(),
             to_cqt_ratio=rms_detached.norm() / cqt_detached.norm().clamp_min(1e-8),
-            layer_scale_mean_abs=layer_scale.abs().mean(),
-            layer_scale_max_abs=layer_scale.abs().amax(),
         )
 
     def remove_weight_norm(self) -> None:
