@@ -25,6 +25,9 @@ def generator_loss_metrics(
         "loss_g_waveform": float(
             output.waveform.raw.detach().cpu()
         ),
+        "loss_g_amplitude_excess": float(
+            output.amplitude_excess.raw.detach().cpu()
+        ),
         "loss_g_temporal_gradient": float(
             output.temporal_gradient.raw.detach().cpu()
         ),
@@ -58,6 +61,9 @@ def generator_loss_metrics(
         ),
         "loss_g_weighted/waveform": float(
             output.waveform.weighted.detach().cpu()
+        ),
+        "loss_g_weighted/amplitude_excess": float(
+            output.amplitude_excess.weighted.detach().cpu()
         ),
         "loss_g_weighted/temporal_gradient": float(
             output.temporal_gradient.weighted.detach().cpu()
@@ -499,6 +505,7 @@ def generator_loss_contribution_metrics(
         ),
         "mrstft": output.mrstft.weighted,
         "waveform": output.waveform.weighted,
+        "amplitude_excess": output.amplitude_excess.weighted,
         "temporal_gradient": (
             output.temporal_gradient.weighted
         ),

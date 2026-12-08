@@ -7,6 +7,7 @@ import torch.nn as nn
 
 from vocoder.src.nes_vocoder.config.schema import VocoderLossConfig
 from vocoder.src.nes_vocoder.losses.components.adversarial_loss import family_balanced_generator_adversarial_loss
+from vocoder.src.nes_vocoder.losses.components.amplitude_excess_loss import amplitude_excess_loss
 from vocoder.src.nes_vocoder.losses.components.band_power_loss import MultiResolutionBandPowerLoss, \
     MultiResolutionBandPowerLossOutput
 from vocoder.src.nes_vocoder.losses.components.cqt_consistency_loss import CQTLogMagnitudeLoss, CQTConsistencyLossOutput
@@ -229,6 +230,7 @@ class VocoderGeneratorLossOutput:
     feature_matching: WeightedLossComponent
     mrstft: WeightedLossComponent
     waveform: WeightedLossComponent
+    amplitude_excess: WeightedLossComponent
     temporal_gradient: WeightedLossComponent
     rms_envelope: WeightedLossComponent
     band_power: WeightedLossComponent
@@ -322,6 +324,10 @@ def compute_vocoder_generator_loss(
     loss_waveform_raw = waveform_loss(
         fake_audio,
         real_audio,
+    )
+
+    loss_amplitude_excess_raw = amplitude_excess_loss(
+        fake_audio,
     )
 
     temporal_gradient_output = None
@@ -438,6 +444,11 @@ def compute_vocoder_generator_loss(
         weight=cfg.lambda_waveform,
     )
 
+    amplitude_excess = make_weighted_loss_component(
+        raw=loss_amplitude_excess_raw,
+        weight=cfg.lambda_amplitude_excess,
+    )
+
     temporal_gradient = make_weighted_loss_component(
         raw=loss_temporal_gradient_raw,
         weight=cfg.lambda_temporal_gradient,
@@ -478,6 +489,7 @@ def compute_vocoder_generator_loss(
         + feature_matching.weighted
         + mrstft.weighted
         + waveform.weighted
+        + amplitude_excess.weighted
         + temporal_gradient.weighted
         + rms_envelope.weighted
         + band_power.weighted
@@ -493,6 +505,7 @@ def compute_vocoder_generator_loss(
         feature_matching=feature_matching,
         mrstft=mrstft,
         waveform=waveform,
+        amplitude_excess=amplitude_excess,
         temporal_gradient=temporal_gradient,
         rms_envelope=rms_envelope,
         band_power=band_power,
