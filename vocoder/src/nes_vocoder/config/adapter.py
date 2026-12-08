@@ -33,6 +33,8 @@ def build_generator_config(
         eca=source.eca,
         context=source.context,
         rms_embedding=source.rms_embedding,
+        decoder_film=source.decoder_film,
+        encoder=source.encoder,
     )
 
 
@@ -207,6 +209,7 @@ def build_loss_config(
         lambda_feature_matching=source.lambda_feature_matching,
         lambda_mrstft=source.lambda_mrstft,
         lambda_waveform=source.lambda_waveform,
+        lambda_amplitude_excess=source.lambda_amplitude_excess,
         lambda_temporal_gradient=source.lambda_temporal_gradient,
         lambda_rms_envelope=source.lambda_rms_envelope,
         lambda_band_power=source.lambda_band_power,

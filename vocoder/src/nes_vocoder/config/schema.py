@@ -276,6 +276,7 @@ class VocoderLossConfig:
     lambda_dc_offset: float = 0.0
     lambda_cqt: float = 0.0
     lambda_rail_occupancy: float = 0.0
+    lambda_amplitude_excess: float = 0.0
 
     mrstft: MRSTFTConfig = field(default_factory=MRSTFTConfig)
     feature_matching: FeatureMatchingLossConfig = field(default_factory=FeatureMatchingLossConfig)
@@ -551,6 +552,7 @@ class ContextTrunkConfig:
 @dataclass(frozen=True)
 class RMSEmbeddingConfig:
     enabled: bool = True
+    stem_embedding: bool = True
     hidden_channels: int = 64
     kernel_size: int = 7
     layer_scale_initial: float = 1e-3
