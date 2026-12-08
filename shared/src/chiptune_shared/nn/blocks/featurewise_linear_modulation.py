@@ -129,7 +129,7 @@ class BoundedTemporalFiLM1d(
                 "Unexpected FiLM encoder layout."
             )
 
-        nn.init.normal_(first.weight, mean=0.0, std=0.01)
+        nn.init.kaiming_normal_(first.weight)
 
         if first.bias is not None:
             nn.init.zeros_(first.bias)
@@ -183,14 +183,6 @@ class BoundedTemporalFiLM1d(
                 f"got {condition.shape[1]}."
             )
 
-        if condition.shape[-1] != features.shape[-1]:
-            condition = F.interpolate(
-                condition.float(),
-                size=features.shape[-1],
-                mode="linear",
-                align_corners=False,
-            ).to(dtype=features.dtype)
-
         if activity.ndim != 3:
             raise ValueError(
                 "Expected activity [B,1,T], "
@@ -222,6 +214,14 @@ class BoundedTemporalFiLM1d(
         encoded = self.condition_encoder(condition)
 
         parameters = self.parameter_projection(encoded)
+
+        if parameters.shape[-1] != features.shape[-1]:
+            parameters = F.interpolate(
+                parameters.float(),
+                size=features.shape[-1],
+                mode="linear",
+                align_corners=False,
+            ).to(dtype=features.dtype)
 
         if self.shift_enabled:
             raw_scale, raw_shift = parameters.chunk(2, dim=1)
