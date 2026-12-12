@@ -7,7 +7,6 @@ import torch
 from matplotlib import pyplot as plt
 
 from shared.src.chiptune_shared.cqt.cache import discover_cache_records
-from vocoder.src.nes_vocoder.data.dataset import load_processed_waveform
 
 
 def normalize_path_string(path: str | Path) -> str:
@@ -51,68 +50,6 @@ def find_cache_payload_for_source_path(
         "Could not find matching CQT cache payload for source_path:\n"
         f"{source_path}"
     )
-
-
-def build_fixed_vocoder_batch(
-    chip_cache_root: Path,
-    source_path: Path,
-    frame_start: int,
-    segment_frames: int,
-    sample_rate: int,
-    hop_length: int,
-    trim_top_db: float = 60.0,
-    target_peak: float = 0.95,
-) -> dict[str, Any]:
-    payload, cache_path = find_cache_payload_for_source_path(
-        chip_cache_root=chip_cache_root,
-        source_path=source_path,
-    )
-
-    metadata = payload.get("metadata", {})
-    cqt = payload["cqt_mag"].float()
-
-    # [1, F, T] -> [F, T]
-    if cqt.ndim == 3 and cqt.shape[0] == 1:
-        cqt = cqt[0]
-
-    if cqt.ndim != 2:
-        raise ValueError(f"Expected CQT [F,T], got {tuple(cqt.shape)}")
-
-    frame_end = frame_start + segment_frames
-
-    cqt_segment = cqt[:, frame_start:frame_end]
-
-    if cqt_segment.shape[-1] < segment_frames:
-        cqt_segment = torch.nn.functional.pad(
-            cqt_segment,
-            (0, segment_frames - cqt_segment.shape[-1]),
-            value=-1.0,
-        )
-
-    waveform = load_processed_waveform(
-        source_path=source_path,
-        sample_rate=sample_rate,
-        trim_top_db=trim_top_db,
-        target_peak=target_peak,
-    )
-
-    segment_samples = segment_frames * hop_length
-    sample_start = frame_start * hop_length
-    sample_end = sample_start + segment_samples
-
-    audio_segment = waveform[sample_start:sample_end]
-    audio_segment = pad_1d(audio_segment, segment_samples).unsqueeze(0)
-
-    return {
-        "cqt": cqt_segment.unsqueeze(0),          # [1, F, T]
-        "audio": audio_segment.unsqueeze(0),     # [1, 1, samples]
-        "cache_path": [str(cache_path)],
-        "source_path": [metadata.get("source_path", str(source_path))],
-        "frame_start": torch.tensor([frame_start], dtype=torch.long),
-        "frame_end": torch.tensor([frame_end], dtype=torch.long),
-        "sample_start": torch.tensor([sample_start], dtype=torch.long),
-        "sample_end": torch.tensor([sample_end], dtype=torch.long),
-    }
 
 
 def tensor_to_audio_np(x: torch.Tensor) -> np.ndarray:
