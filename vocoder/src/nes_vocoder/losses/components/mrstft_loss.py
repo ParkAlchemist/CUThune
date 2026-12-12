@@ -8,6 +8,7 @@ from torch import nn as nn
 from torch.nn import functional as F
 
 from vocoder.src.nes_vocoder.config.schema import MRSTFTConfig
+from vocoder.src.nes_vocoder.losses.components.spectral_supervision import crop_spectral_supervision
 
 
 @dataclass(frozen=True)
@@ -197,9 +198,43 @@ class SingleResolutionSTFTLoss(nn.Module):
             self,
             fake_audio: torch.Tensor,
             real_audio: torch.Tensor,
+            *,
+            supervision_start_sample: int | None = None,
+            supervision_end_sample: int | None = None,
     ) -> tuple[torch.Tensor, ...]:
+        if fake_audio.shape != real_audio.shape:
+            raise ValueError(
+                "Fake and real audio must have the same shape, "
+                f"got fake={tuple(fake_audio.shape)} "
+                f"and real={tuple(real_audio.shape)}."
+            )
+
+        if (supervision_start_sample is None) != (supervision_end_sample is None):
+            raise ValueError(
+                f"Both supervision boundaries must be provided together."
+            )
+
+        waveform_length = int(fake_audio.shape[-1])
+
         fake_mag = self._stft_magnitude(fake_audio)
         real_mag = self._stft_magnitude(real_audio)
+
+        if supervision_start_sample is not None and supervision_end_sample is not None:
+            fake_mag = crop_spectral_supervision(
+                fake_mag,
+                hop_length=self.hop_size,
+                start_sample=supervision_start_sample,
+                end_sample=supervision_end_sample,
+                waveform_length=waveform_length,
+            )
+
+            real_mag = crop_spectral_supervision(
+                real_mag,
+                hop_length=self.hop_size,
+                start_sample=supervision_start_sample,
+                end_sample=supervision_end_sample,
+                waveform_length=waveform_length,
+            )
 
         spectral_convergence, reference_norm_mean, relative_regime_weight, floor_activation_fraction = self._stft_spectral_convergence(fake_mag, real_mag, reference_floor=self.reference_floor)
 
@@ -255,6 +290,9 @@ class MultiResolutionSTFTLoss(nn.Module):
         self,
         fake_audio: torch.Tensor,
         real_audio: torch.Tensor,
+        *,
+        supervision_start_sample: int | None = None,
+        supervision_end_sample: int | None = None,
     ) -> MultiResolutionSTFTLossOutput:
         resolution_outputs: list[STFTResolutionLossOutput] = []
 
@@ -269,7 +307,18 @@ class MultiResolutionSTFTLoss(nn.Module):
             self.config.win_lengths,
             self.losses
         ):
-            spectral_convergence, log_magnitude, reference_norm_mean, relative_regime_weight, floor_activation_fraction = loss_func(fake_audio, real_audio)
+            (
+                spectral_convergence,
+                log_magnitude,
+                reference_norm_mean,
+                relative_regime_weight,
+                floor_activation_fraction,
+            ) = loss_func(
+                fake_audio,
+                real_audio,
+                supervision_start_sample,
+                supervision_end_sample,
+            )
 
             resolution_outputs.append(
                 STFTResolutionLossOutput(

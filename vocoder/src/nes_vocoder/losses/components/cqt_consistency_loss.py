@@ -10,6 +10,7 @@ from torch.nn import functional as F
 from nnAudio.features import CQT1992v2
 
 from vocoder.src.nes_vocoder.config.schema import CQTConsistencyLossConfig
+from vocoder.src.nes_vocoder.losses.components.spectral_supervision import crop_spectral_supervision
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,9 @@ class CQTLogMagnitudeLoss(nn.Module):
             self,
             prediction: torch.Tensor,
             target: torch.Tensor,
+            *,
+            supervision_start_sample: int | None = None,
+            supervision_end_sample: int | None = None,
     ) -> CQTConsistencyLossOutput:
         if prediction.shape != target.shape:
             raise ValueError(
@@ -143,6 +147,13 @@ class CQTLogMagnitudeLoss(nn.Module):
 
         self._validate_waveform(prediction, name="prediction")
         self._validate_waveform(target, name="target")
+
+        if (supervision_start_sample is None) != (supervision_end_sample is None):
+            raise ValueError(
+                "Both supervision boundaries must be provided together."
+            )
+
+        waveform_length = int(prediction.shape[-1])
 
         autocast_context = (
             torch.amp.autocast(
@@ -163,6 +174,23 @@ class CQTLogMagnitudeLoss(nn.Module):
                 raise RuntimeError(
                     "Prediction and target CQT shapes differ: "
                     f"{tuple(prediction_magnitude.shape)} != {tuple(target_magnitude.shape)}"
+                )
+
+            if supervision_start_sample is not None and supervision_end_sample is not None:
+                prediction_magnitude = crop_spectral_supervision(
+                    prediction_magnitude,
+                    hop_length=self.analysis_config.hop_length,
+                    start_sample=supervision_start_sample,
+                    end_sample=supervision_end_sample,
+                    waveform_length=waveform_length,
+                )
+
+                target_magnitude = crop_spectral_supervision(
+                    target_magnitude,
+                    hop_length=self.analysis_config.hop_length,
+                    start_sample=supervision_start_sample,
+                    end_sample=supervision_end_sample,
+                    waveform_length=waveform_length,
                 )
 
             prediction_log_magnitude = torch.log(prediction_magnitude.clamp_min(self.eps))
