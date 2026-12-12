@@ -689,7 +689,7 @@ class CQTEncoder(nn.Module):
                     temporal_kernel_size=temporal_kernel_size,
                     frequency_stride=2,
                     normalization=normalization,
-                    cqt_floor_value=cqt_floor_value,
+                    cqt_floor_value=cqt_floor_value if stage_index == 0 else 0.0,
                 )
             )
 
