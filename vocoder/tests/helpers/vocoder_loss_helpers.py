@@ -579,6 +579,8 @@ def make_test_generator_loss_output(
     rail_occupancy_raw: float = 2.0,
     rail_occupancy_weight: float = 1.0,
     rail_occupancy_output: MultiScaleRailOccupancyLossOutput | None = None,
+    amplitude_excess_raw: float = 2.0,
+    amplitude_excess_weight: float = 1.0,
     device: torch.device | str = "cpu",
 ) -> VocoderGeneratorLossOutput:
     adversarial = make_test_weighted_component(
@@ -649,6 +651,12 @@ def make_test_generator_loss_output(
         device=device,
     )
 
+    amplitude_excess = make_test_weighted_component(
+        raw=amplitude_excess_raw,
+        weight=amplitude_excess_weight,
+        device=device,
+    )
+
     if adversarial_families is None:
         adversarial_families = {
             "mpd": scalar_tensor(
@@ -682,6 +690,7 @@ def make_test_generator_loss_output(
         + dc_offset.weighted
         + cqt_consistency.weighted
         + rail_occupancy.weighted
+        + amplitude_excess.weighted
     )
 
     return VocoderGeneratorLossOutput(
@@ -701,6 +710,7 @@ def make_test_generator_loss_output(
         dc_offset=dc_offset,
         cqt_consistency=cqt_consistency,
         rail_occupancy=rail_occupancy,
+        amplitude_excess=amplitude_excess,
         adversarial_families=(
             adversarial_families
         ),

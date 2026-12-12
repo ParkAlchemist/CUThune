@@ -474,6 +474,7 @@ def test_generator_total_matches_weighted_components() -> None:
         + output.dc_offset.weighted
         + output.cqt_consistency.weighted
         + output.rail_occupancy.weighted
+        + output.amplitude_excess.weighted
     )
 
     assert torch.allclose(
