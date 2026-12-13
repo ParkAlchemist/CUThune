@@ -158,11 +158,12 @@ def run_validation(
             if batch_index >= max_batches:
                 break
 
-            cqt = batch["cqt"].to(runtime.device, non_blocking=True)
-            rms_envelope = batch["rms_envelope"].to(
+            cqt = batch["cqt_extended"].to(runtime.device, non_blocking=True)
+            rms_envelope = batch["rms_envelope_extended"].to(
                 runtime.device,
                 non_blocking=True,
             )
+            context_frames = int(batch["generator_context_frames"][0])
             real_audio = batch["audio"].to(
                 runtime.device,
                 non_blocking=True,
@@ -184,6 +185,7 @@ def run_validation(
                 output = generator(
                     cqt,
                     rms_envelope,
+                    context_frames=context_frames,
                     return_diagnostics=True,
                 )
 

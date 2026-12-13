@@ -456,6 +456,7 @@ class VocoderDataConfig:
 
     segment_frames: int = 128
     loss_context_frames: int = 0
+    generator_context_frames: int = 0
 
     train_windows_per_track: int = 8
     validation_windows_per_track: int = 5

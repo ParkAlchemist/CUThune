@@ -68,6 +68,29 @@ class EncoderFeatureFusion(nn.Module):
         return self.fusion_proj(fused)
 
 
+def crop_temporal_context(
+    value: torch.Tensor,
+    *,
+    context_frames: int,
+) -> torch.Tensor:
+    if context_frames < 0:
+        raise ValueError(
+            "context_frames must be non-negative."
+        )
+
+    if context_frames == 0:
+        return value
+
+    if value.shape[-1] <= 2 * context_frames:
+        raise ValueError(
+            "Sequence too short for context crop: "
+            f"length={value.shape[-1]}, "
+            f"context={context_frames}."
+        )
+
+    return value[..., context_frames:-context_frames]
+
+
 class CQTUHiFiGANGenerator(nn.Module):
     """
     Lightweight CQT-conditioned HiFi-GAN-style generator.
@@ -280,6 +303,7 @@ class CQTUHiFiGANGenerator(nn.Module):
             cqt: torch.Tensor,
             rms_envelope: torch.Tensor,
             *,
+            context_frames: int = 0,
             return_diagnostics: bool = False,
     ) -> torch.Tensor | GeneratorForwardOutput:
         if cqt.ndim == 4:
@@ -322,15 +346,42 @@ class CQTUHiFiGANGenerator(nn.Module):
             x = self.feature_fusion(cqt_features, rms_features)
 
             if return_diagnostics:
+                rms_features_center = crop_temporal_context(
+                    rms_features,
+                    context_frames=context_frames,
+                )
+                cqt_features_center = crop_temporal_context(
+                    cqt_features,
+                    context_frames=context_frames,
+                )
+                rms_activity_center = crop_temporal_context(
+                    rms_activity,
+                    context_frames=context_frames,
+                )
                 rms_diagnostics = self._rms_diagnostics(
-                    activity=rms_activity,
-                    rms_features=rms_features,
-                    cqt_features=cqt_features,
+                    activity=rms_activity_center,
+                    rms_features=rms_features_center,
+                    cqt_features=cqt_features_center,
                 )
         else:
             x = cqt_features
 
         x = self.context_trunk(x)
+
+        x = crop_temporal_context(
+            x,
+            context_frames=context_frames,
+        )
+
+        rms_features = crop_temporal_context(
+            rms_features,
+            context_frames=context_frames,
+        )
+
+        rms_activity = crop_temporal_context(
+            rms_activity,
+            context_frames=context_frames,
+        )
 
         num_resblocks_per_stage = len(self.config.resblock_kernel_sizes)
         resblock_index = 0

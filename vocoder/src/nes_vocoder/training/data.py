@@ -101,6 +101,9 @@ def build_vocoder_dataloaders(
         loss_context_frames=(
             config.data.loss_context_frames
         ),
+        generator_context_frames=(
+            config.data.generator_context_frames
+        ),
         train_windows_per_track=(
             config.data
             .train_windows_per_track

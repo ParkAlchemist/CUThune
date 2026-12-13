@@ -596,6 +596,7 @@ def augment_vocoder_segment(
     normalized_rms: torch.Tensor,
     audio: torch.Tensor,
     config: VocoderAugmentationConfig,
+    audio_extended: torch.Tensor | None = None,
 ) -> AugmentationResult:
     config.validate()
 
@@ -603,7 +604,7 @@ def augment_vocoder_segment(
     cqt = cqt.clone()
     linear_rms = linear_rms.clone()
     normalized_rms = normalized_rms.clone()
-    audio = audio.clone()
+    audio = audio_extended.clone() if audio_extended is not None else audio.clone()
 
     gain_applied = False
     requested_gain_db = 0.0
@@ -660,3 +661,56 @@ def augment_vocoder_segment(
         cqt_noise_rms=cqt_noise_rms,
         cqt_noise_max_abs=cqt_noise_max_abs,
     )
+
+
+def extract_aligned_window(
+    value: torch.Tensor,
+    *,
+    start: int,
+    length: int,
+    padding_value: float,
+) -> torch.Tensor:
+    """
+    Extract a window using absolute sequence coordinates.
+
+    Supports negative starts and windows extending beyond
+    the available sequence.
+
+    Input:
+        [..., T]
+
+    Output:
+        [..., length]
+    """
+    if length <= 0:
+        raise ValueError(
+            "length must be positive."
+        )
+
+    total = int(value.shape[-1])
+    end = start + length
+
+    source_start = max(0, min(total, start))
+    source_end = max(source_start, min(total, end))
+
+    left_padding = max(0, -start)
+    right_padding = max(0, end - total)
+
+    result = value[..., source_start:source_end]
+
+    result = F.pad(
+        result,
+        (left_padding, right_padding),
+        mode="constant",
+        value=padding_value,
+    )
+
+    if result.shape[-1] != length:
+        raise RuntimeError(
+            "Aligned window length mismatch: "
+            f"expected {length}, "
+            f"got {result.shape[-1]}."
+        )
+
+    return result
+

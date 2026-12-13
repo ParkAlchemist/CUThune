@@ -75,12 +75,13 @@ def vocoder_train_micro_step(
     generator = models.generator
     discriminator = models.discriminator
 
-    cqt = batch["cqt"].to(device, non_blocking=True)
-    rms_envelope = batch["rms_envelope"].to(device, non_blocking=True)
+    cqt = batch["cqt_extended"].to(device, non_blocking=True)
+    rms_envelope = batch["rms_envelope_extended"].to(device, non_blocking=True)
     real_audio = batch["audio"].to(device, non_blocking=True)
     real_audio_extended = batch["audio_extended"].to(device, non_blocking=True)
     supervision_start_sample = batch["supervision_start_sample"]
     supervision_end_sample = batch["supervision_end_sample"]
+    context_frames = int(batch["generator_context_frames"][0])
 
     autocast_dtype = {"float16": torch.float16, "float32": torch.float32, "bfloat16": torch.bfloat16}[dtype]
     autocast_enabled = (use_amp and device.type == "cuda")
@@ -94,7 +95,7 @@ def vocoder_train_micro_step(
         dtype=autocast_dtype,
     ):
         with torch.no_grad():
-            fake_audio_for_d = generator(cqt, rms_envelope)
+            fake_audio_for_d = generator(cqt, rms_envelope, context_frames=context_frames)
 
         discriminator_outputs_d = discriminator(
             real_audio.float(),
@@ -146,7 +147,7 @@ def vocoder_train_micro_step(
             enabled=autocast_enabled,
             dtype=autocast_dtype,
         ):
-            generator_output = generator(cqt, rms_envelope, return_diagnostics=True)
+            generator_output = generator(cqt, rms_envelope, context_frames=context_frames, return_diagnostics=True)
 
             if not isinstance(generator_output, GeneratorForwardOutput):
                 raise RuntimeError("Generator diagnostic forward did not return a GeneratorForwardOutput")

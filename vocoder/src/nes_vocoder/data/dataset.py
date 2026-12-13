@@ -13,7 +13,7 @@ from shared.src.chiptune_shared.cqt.cache import discover_cache_records
 from vocoder.src.nes_vocoder.config.schema import VocoderWindowSamplingConfig, VocoderAugmentationConfig
 from vocoder.src.nes_vocoder.data.utils import WindowCandidates, AugmentationResult, extract_extended_waveform, \
     pad_to_length, stable_split_key, split_cache_records, write_split_manifest, build_window_candidates, \
-    load_processed_waveform, augment_vocoder_segment
+    load_processed_waveform, augment_vocoder_segment, extract_aligned_window
 
 EXPECTED_CACHE_VERSION = 4
 
@@ -52,6 +52,7 @@ class CQTVocoderDataset(Dataset):
         hop_length: int = 256,
         segment_frames: int = 128,
         loss_context_frames: int = 0,
+        generator_context_frames: int = 0,
         windows_per_track: int = 8,
         cache_waveforms: int = 4,
         cache_candidates: int = 256,
@@ -73,15 +74,25 @@ class CQTVocoderDataset(Dataset):
                 f"loss_context_frames must be non-negative, got {loss_context_frames}."
             )
 
+        if generator_context_frames < 0:
+            raise ValueError(
+                f"generator_context_frames must be non-negative, got {generator_context_frames}."
+            )
+
         self.chip_cache_root = Path(chip_cache_root)
         self.split = split
         self.sample_rate = int(sample_rate)
         self.hop_length = int(hop_length)
+
         self.segment_frames = int(segment_frames)
         self.segment_samples = self.segment_frames * self.hop_length
         self.loss_context_frames = int(loss_context_frames)
         self.loss_context_samples = self.loss_context_frames * self.hop_length
         self.extended_segment_samples = self.segment_samples + 2 * self.loss_context_samples
+
+        self.generator_context_frames = int(generator_context_frames)
+        self.generator_input_frames = self.segment_frames + 2 * self.generator_context_frames
+
         self.windows_per_track = max(1, int(windows_per_track))
         self.sampling = sampling or VocoderWindowSamplingConfig()
         self.augmentation = augmentation or VocoderAugmentationConfig()
@@ -218,9 +229,18 @@ class CQTVocoderDataset(Dataset):
 
         end_frame = start_frame + self.segment_frames
 
+        context_start_frame = start_frame - self.generator_context_frames
+        context_end_frame = start_frame + self.segment_frames + self.generator_context_frames
+
         cqt_segment = pad_to_length(
             cqt[:, start_frame:end_frame],
             target_length=self.segment_frames,
+            padding_value=-1.0,
+        )
+        cqt_extended = extract_aligned_window(
+            cqt,
+            start=context_start_frame,
+            length=self.generator_input_frames,
             padding_value=-1.0,
         )
         rms_segment = pad_to_length(
@@ -228,11 +248,26 @@ class CQTVocoderDataset(Dataset):
             target_length=self.segment_frames,
             padding_value=0.0,
         )
+        rms_extended = extract_aligned_window(
+            frame_rms,
+            start=context_start_frame,
+            length=self.generator_input_frames,
+            padding_value=0.0,
+        )
         normalized_rms_segment = pad_to_length(
             normalized_rms[:, start_frame:end_frame],
             target_length=self.segment_frames,
             padding_value=-1.0,
         )
+        normalized_rms_extended = extract_aligned_window(
+            normalized_rms,
+            start=context_start_frame,
+            length=self.generator_input_frames,
+            padding_value=-1.0,
+        )
+
+        center_start = self.generator_context_frames
+        center_end = center_start + self.segment_frames
 
         waveform = self._load_waveform(metadata)
 
@@ -258,25 +293,26 @@ class CQTVocoderDataset(Dataset):
         if self.split == "train" and self.augmentation.enabled:
             augmentation_result = (
                 augment_vocoder_segment(
-                    cqt=cqt_segment,
-                    linear_rms=rms_segment,
-                    normalized_rms=normalized_rms_segment,
+                    cqt=cqt_extended,
+                    linear_rms=rms_extended,
+                    normalized_rms=normalized_rms_extended,
                     audio=audio_segment,
                     config=self.augmentation,
+                    audio_extended=audio_extended,
                 )
             )
 
-            cqt_segment = augmentation_result.cqt
-            rms_segment = augmentation_result.linear_rms
-            normalized_rms_segment = augmentation_result.normalized_rms
-            audio_segment = augmentation_result.audio
+            cqt_segment = augmentation_result.cqt[..., center_start:center_end]
+            rms_segment = augmentation_result.linear_rms[..., center_start:center_end]
+            normalized_rms_segment = augmentation_result.normalized_rms[..., center_start:center_end]
+            audio_extended = augmentation_result.audio
 
             if augmentation_result.gain_applied:
                 applied_gain = 10 ** (
                     augmentation_result.applied_gain_db / 20.0
                 )
 
-                audio_extended = audio_extended * applied_gain
+                audio_segment = audio_segment * applied_gain
 
             if not torch.allclose(
                 audio_extended[..., supervision_start:supervision_end],
@@ -342,6 +378,10 @@ class CQTVocoderDataset(Dataset):
             "augmentation_cqt_noise_max_abs": float(cqt_noise_max_abs),
 
             "audio_extended": audio_extended,
+            "cqt_extended": cqt_extended,
+            "rms_envelope_extended": normalized_rms_extended,
+            "rms_envelope_linear_extended": rms_extended,
+            "generator_context_frames": self.generator_context_frames,
             "supervision_start_sample": supervision_start,
             "supervision_end_sample": supervision_end,
             "context_left_valid_samples": extended_window.left_valid_samples,
@@ -562,6 +602,7 @@ def build_vocoder_datasets(
     hop_length: int,
     segment_frames: int,
     loss_context_frames: int,
+    generator_context_frames: int,
     train_windows_per_track: int,
     validation_windows_per_track: int,
     validation_fraction: float,
@@ -580,6 +621,7 @@ def build_vocoder_datasets(
         hop_length=hop_length,
         segment_frames=segment_frames,
         loss_context_frames=loss_context_frames,
+        generator_context_frames=generator_context_frames,
         windows_per_track=train_windows_per_track,
         cache_waveforms=cache_waveforms,
         sampling=sampling,
@@ -596,6 +638,7 @@ def build_vocoder_datasets(
         hop_length=hop_length,
         segment_frames=segment_frames,
         loss_context_frames=loss_context_frames,
+        generator_context_frames=generator_context_frames,
         windows_per_track=validation_windows_per_track,
         cache_waveforms=max(2, cache_waveforms // 2),
         sampling=sampling,

@@ -99,15 +99,15 @@ def export_preview_wavs(
     try:
         written = 0
         for batch in preview_batches:
-            cqt = batch["cqt"].to(
+            cqt = batch["cqt_extended"].to(
                 device,
                 non_blocking=True,
             )
-            rms_envelope = batch["rms_envelope"].to(
+            rms_envelope = batch["rms_envelope_extended"].to(
                 device,
                 non_blocking=True,
             )
-            rms_envelope_linear = batch["rms_envelope_linear"].to(
+            rms_envelope_linear = batch["rms_envelope_linear_extended"].to(
                 device,
                 non_blocking=True,
             )
@@ -121,6 +121,7 @@ def export_preview_wavs(
             )
             supervision_start_sample = batch["supervision_start_sample"]
             supervision_end_sample = batch["supervision_end_sample"]
+            context_frames = int(batch["generator_context_frames"][0])
 
             with torch.amp.autocast(
                 device_type=device.type,
@@ -130,7 +131,7 @@ def export_preview_wavs(
                     and device.type == "cuda"
                 ),
             ):
-                fake_audio = generator(cqt, rms_envelope)
+                fake_audio = generator(cqt, rms_envelope, context_frames=context_frames)
 
             supervision = build_extended_supervision(
                 prediction=fake_audio,
