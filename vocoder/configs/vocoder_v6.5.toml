@@ -378,6 +378,15 @@ preview_num_samples = 4
 keep_numbered_checkpoints = 10
 tensorboard = true
 
+[logging.metric_collection]
+core_interval = 1
+model_interval = 10
+detailed_interval = 50
+metadata_interval = 1
+
+vectorized_gpu_accumulation = true
+native_device_accumulation = true
+
 [control]
 enabled = true
 poll_every_steps = 10

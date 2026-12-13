@@ -79,6 +79,32 @@ class AugmentationConfig:
     frequency_mask_probability: float = 0.0
 
 
+@dataclass(frozen=True)
+class MetricCollectionConfig:
+    core_interval: int = 1
+    model_interval: int = 10
+    detailed_interval: int = 50
+    metadata_interval: int = 1
+
+    vectorized_gpu_accumulation: bool = True
+    native_device_accumulation: bool = True
+
+    def validate(self) -> None:
+        for name in (
+            "core_interval",
+            "model_interval",
+            "detailed_interval",
+            "metadata_interval",
+        ):
+            value = getattr(self, name)
+
+            if value <= 0:
+                raise ValueError(
+                    f"{name} must be positive, "
+                    f"got {value}."
+                )
+
+
 @dataclass
 class LogConfig:
     log_every_steps: int = 50
@@ -88,6 +114,39 @@ class LogConfig:
     preview_num_samples: int = 4
     keep_numbered_checkpoints: int = 10
     tensorboard: bool = True
+
+    metric_collection: MetricCollectionConfig = field(
+        default_factory=MetricCollectionConfig
+    )
+
+    def validate(self) -> None:
+        if self.log_every_steps <= 0:
+            raise ValueError(
+                "logging.log_every_steps must be positive."
+            )
+
+        for name in (
+            "status_every_steps",
+            "save_every_steps",
+            "preview_every_steps",
+        ):
+            if getattr(self, name) < 0:
+                raise ValueError(
+                    f"logging.{name} must be non-negative."
+                )
+
+        if self.preview_num_samples <= 0:
+            raise ValueError(
+                "logging.preview_num_samples must be positive."
+            )
+
+        if self.keep_numbered_checkpoints < 0:
+            raise ValueError(
+                "logging.keep_numbered_checkpoints must "
+                "be non-negative."
+            )
+
+        self.metric_collection.validate()
 
 
 @dataclass

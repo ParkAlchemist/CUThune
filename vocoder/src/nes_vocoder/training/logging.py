@@ -363,6 +363,7 @@ def write_torchinfo_generator_summary(
     cqt_bins: int,
     segment_frames: int,
     device: torch.device,
+    context_frames: int = 0,
 ) -> str:
     from torchinfo import summary
 
@@ -383,6 +384,7 @@ def write_torchinfo_generator_summary(
                 "mult_adds",
             ),
             verbose=0,
+            context_frames=context_frames,
         )
 
         text = str(result)

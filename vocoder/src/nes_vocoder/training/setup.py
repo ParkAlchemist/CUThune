@@ -12,7 +12,8 @@ from vocoder.src.nes_vocoder.training.logging import (
     write_model_manifest,
     write_model_structure,
     write_torchinfo_generator_summary, )
-from vocoder.src.nes_vocoder.training.metrics import ScalarMetricAccumulator, TensorMetricAccumulator
+from vocoder.src.nes_vocoder.training.metrics import ScalarMetricAccumulator, TensorMetricAccumulator, \
+    VectorMetricAccumulator
 from vocoder.src.nes_vocoder.training.runtime import build_run_paths, create_run_directories, configure_stop_controller
 
 
@@ -58,19 +59,25 @@ def build_training_runtime(
         ),
     )
 
-    torchinfo_text = (
-        write_torchinfo_generator_summary(
-            generator=unwrap_compiled_module(components.models.generator),
-            output_path=(
-                    paths.run_dir
-                    / "torchinfo_generator.txt"
-            ),
-            cqt_bins=config.data.cqt_bins,
-            segment_frames=(
-                config.data.segment_frames
-            ),
-            device=device,
-        )
+    generator_input_frames = (
+            config.data.segment_frames
+            + 2 * config.data.generator_context_frames
+    )
+
+    torchinfo_text = write_torchinfo_generator_summary(
+        generator=unwrap_compiled_module(
+            components.models.generator
+        ),
+        output_path=(
+                paths.run_dir
+                / "torchinfo_generator.txt"
+        ),
+        cqt_bins=config.data.cqt_bins,
+        segment_frames=generator_input_frames,
+        context_frames=(
+            config.data.generator_context_frames
+        ),
+        device=device,
     )
 
     writer = None
@@ -115,8 +122,6 @@ def build_training_runtime(
         config.control
     )
 
-    metric_accumulator = TensorMetricAccumulator(device=device)
-
     return TrainingRuntime(
         config=config,
         config_path=config_path,
@@ -128,6 +133,8 @@ def build_training_runtime(
         overfit_batches=overfit_batches,
         writer=writer,
         stop_controller=stop_controller,
-        metric_accumulator=metric_accumulator
+        core_metric_accumulator=VectorMetricAccumulator(device=device),
+        sparse_metric_accumulator=TensorMetricAccumulator(device=device),
+        cpu_metric_accumulator=ScalarMetricAccumulator(),
     )
 

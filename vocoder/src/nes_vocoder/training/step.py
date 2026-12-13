@@ -13,6 +13,7 @@ from vocoder.src.nes_vocoder.training.logging import (
     discriminator_health_metrics, waveform_diagnostic_metrics, rms_embedding_metrics, film_metrics,
 )
 from vocoder.src.nes_vocoder.models.generator import GeneratorForwardOutput
+from vocoder.src.nes_vocoder.training.metric_schedule import MetricCollectionSchedule
 from vocoder.src.nes_vocoder.training.supervision import build_extended_supervision
 
 
@@ -68,6 +69,7 @@ def vocoder_train_micro_step(
         scaler: torch.amp.GradScaler | None = None,
         dtype: str,
         loss_divisor: int,
+        metric_schedule: MetricCollectionSchedule,
 ) -> VocoderMicroStepResult:
     if loss_divisor < 1:
         raise ValueError(f"loss_divisor must be >= 1, got {loss_divisor}")
@@ -82,6 +84,10 @@ def vocoder_train_micro_step(
     supervision_start_sample = batch["supervision_start_sample"]
     supervision_end_sample = batch["supervision_end_sample"]
     context_frames = int(batch["generator_context_frames"][0])
+
+    collect_model = metric_schedule.model
+    collect_detailed = metric_schedule.detailed
+    request_generator_diagnostics = collect_detailed or collect_model
 
     autocast_dtype = {"float16": torch.float16, "float32": torch.float32, "bfloat16": torch.bfloat16}[dtype]
     autocast_enabled = (use_amp and device.type == "cuda")
@@ -104,28 +110,6 @@ def vocoder_train_micro_step(
 
         discriminator_losses = family_balanced_discriminator_loss(discriminator_outputs_d)
 
-        health_metrics = discriminator_health_metrics(
-            discriminator_outputs_d
-        )
-
-        health_metrics.update(
-            discriminator_branch_metrics(
-                discriminator_outputs_d,
-                mpd_periods=tuple(
-                    discriminator.config.mpd.periods,
-                ),
-                mrd_resolutions=tuple(
-                    discriminator.config.mrd.resolutions
-                ),
-            )
-        )
-
-        discriminator_family = (
-            discriminator_family_losses(
-                discriminator_outputs_d
-            )
-        )
-
         loss_d_total = discriminator_losses.total
         loss_d_backward = loss_d_total / loss_divisor
 
@@ -147,15 +131,35 @@ def vocoder_train_micro_step(
             enabled=autocast_enabled,
             dtype=autocast_dtype,
         ):
-            generator_output = generator(cqt, rms_envelope, context_frames=context_frames, return_diagnostics=True)
+            generator_output = generator(
+                cqt,
+                rms_envelope,
+                context_frames=context_frames,
+                return_diagnostics=request_generator_diagnostics,
+            )
 
-            if not isinstance(generator_output, GeneratorForwardOutput):
-                raise RuntimeError("Generator diagnostic forward did not return a GeneratorForwardOutput")
+            pre_tanh_for_g: torch.Tensor | None = None
+            rms_diag = None
+            film_diag = None
 
-            fake_audio_for_g = generator_output.audio
-            pre_tanh_for_g = generator_output.pre_tanh
-            rms_diag = generator_output.rms_embedding
-            film_diag = generator_output.decoder_film
+            if request_generator_diagnostics:
+                if not isinstance(generator_output, GeneratorForwardOutput):
+                    raise RuntimeError(
+                        "Expected GeneratorForwardOutput."
+                    )
+
+                fake_audio_for_g = generator_output.audio
+                pre_tanh_for_g = generator_output.pre_tanh
+                rms_diag = generator_output.rms_embedding
+                film_diag = generator_output.decoder_film
+
+            else:
+                if not isinstance(generator_output, torch.Tensor):
+                    raise RuntimeError(
+                        "Expected waveform tensor."
+                    )
+
+                fake_audio_for_g = generator_output
 
             extended_supervision = build_extended_supervision(
                 prediction=fake_audio_for_g,
@@ -196,29 +200,53 @@ def vocoder_train_micro_step(
 
     losses.update(discriminator_loss_metrics(discriminator_losses))
 
-    losses.update(health_metrics)
+    if collect_detailed:
+        if pre_tanh_for_g is None:
+            raise RuntimeError(
+                "Detailed waveform diagnostics require "
+                "the generator preactivation."
+            )
 
-    losses.update(
-        waveform_diagnostic_metrics(
-            pre_tanh=pre_tanh_for_g,
-            prediction=fake_audio_for_g,
-            target=real_audio,
-            silence_window_size=256,
-            silence_rms_threshold=1e-3,
+        losses.update(
+            waveform_diagnostic_metrics(
+                pre_tanh=pre_tanh_for_g,
+                prediction=fake_audio_for_g,
+                target=real_audio,
+                silence_window_size=256,
+                silence_rms_threshold=1e-3,
+            )
         )
-    )
 
-    losses.update(
-        rms_embedding_metrics(
-            rms_diag=rms_diag,
+        health_metrics = discriminator_health_metrics(
+            discriminator_outputs_d
         )
-    )
 
-    losses.update(
-        film_metrics(
-            film_diag=film_diag,
+        health_metrics.update(
+            discriminator_branch_metrics(
+                discriminator_outputs_d,
+                mpd_periods=tuple(
+                    discriminator.config.mpd.periods,
+                ),
+                mrd_resolutions=tuple(
+                    discriminator.config.mrd.resolutions
+                ),
+            )
         )
-    )
+
+        losses.update(health_metrics)
+
+    if collect_model:
+        losses.update(
+            rms_embedding_metrics(
+                rms_diag=rms_diag,
+            )
+        )
+
+        losses.update(
+            film_metrics(
+                film_diag=film_diag,
+            )
+        )
 
     losses["supervision/context_samples"] = float(
         extended_supervision.start_sample
@@ -376,6 +404,7 @@ def vocoder_train_step(
     dtype: str,
     grad_clip_generator: float | None,
     grad_clip_discriminator: float | None,
+    metric_schedule: MetricCollectionSchedule,
 ) -> VocoderMicroStepResult:
     zero_vocoder_gradients(optimizers)
 
@@ -388,6 +417,7 @@ def vocoder_train_step(
         scaler=scaler,
         dtype=dtype,
         loss_divisor=1,
+        metric_schedule=metric_schedule,
     )
 
     gradient_metrics = (

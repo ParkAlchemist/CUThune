@@ -4,16 +4,20 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 
+from streamlit.runtime import RuntimeConfig
 from tqdm import tqdm
 import torch
 
+from vocoder.src.nes_vocoder.config.schema import RunConfig, VocoderExperimentConfig
 from vocoder.src.nes_vocoder.training.accumulation import average_loss_dicts, accumulation_windows
 from vocoder.src.nes_vocoder.training.checkpointing import save_checkpoint, prune_numbered_checkpoints
-from vocoder.src.nes_vocoder.training.context import TrainingComponents, TrainingState
+from vocoder.src.nes_vocoder.training.context import TrainingComponents, TrainingState, TrainingRuntime
 from vocoder.src.nes_vocoder.training.logging import (
     collect_context_parameter_metrics,
     write_status, collect_generator_output_parameter_metrics, sampling_metrics, augmentation_metrics, )
-from vocoder.src.nes_vocoder.training.metrics import split_logging_metrics, log_interval_maxima
+from vocoder.src.nes_vocoder.training.metric_schedule import build_metric_schedule, MetricCollectionSchedule
+from vocoder.src.nes_vocoder.training.metrics import split_logging_metrics, log_interval_maxima, route_metrics, \
+    assert_disjoint_metric_keys
 from vocoder.src.nes_vocoder.training.preview import export_preview_wavs
 from vocoder.src.nes_vocoder.training.runtime import derive_training_seed, set_seed
 from vocoder.src.nes_vocoder.training.schedulers import step_vocoder_schedulers, get_vocoder_learning_rates
@@ -27,6 +31,7 @@ class OptimizerUpdateResult:
     losses: dict[str, torch.Tensor | float]
     samples_processed: int
     microbatches_processed: int
+    metric_schedule: MetricCollectionSchedule
 
 
 def amp_dtype_from_name(name: str) -> torch.dtype:
@@ -82,7 +87,7 @@ def require_finite_metrics(
 def perform_optimizer_update(
     *,
     microbatches: list[dict],
-    config,
+    config: VocoderExperimentConfig,
     components: TrainingComponents,
     state: TrainingState,
     device: torch.device,
@@ -98,6 +103,11 @@ def perform_optimizer_update(
         config.amp.enabled
         and device.type == "cuda"
         and next_global_step >= config.amp.start_step
+    )
+
+    metric_schedule = build_metric_schedule(
+        step=next_global_step,
+        config=config.logging.metric_collection,
     )
 
     accumulation_size = len(microbatches)
@@ -122,11 +132,7 @@ def perform_optimizer_update(
                 scaler=components.scaler if use_amp else None,
                 dtype=config.amp.dtype,
                 loss_divisor=accumulation_size,
-            )
-
-            require_finite_metrics(
-                result.losses,
-                device=device,
+                metric_schedule=metric_schedule,
             )
 
             micro_losses.append(
@@ -191,6 +197,7 @@ def perform_optimizer_update(
         losses=losses,
         samples_processed=samples_processed,
         microbatches_processed=accumulation_size,
+        metric_schedule=metric_schedule,
     )
 
 
@@ -309,7 +316,7 @@ def materialize_metrics(
 def run_epoch(
     *,
     epoch: int,
-    runtime,
+    runtime: TrainingRuntime,
     state: TrainingState,
     resume_seed_offset: int = 0,
 ) -> None:
@@ -365,6 +372,8 @@ def run_epoch(
         leave=True,
     )
 
+    pending_latest_metrics: dict[str, torch.Tensor | float] = {}
+
     for microbatches in progress:
         state.epoch = epoch
 
@@ -379,39 +388,48 @@ def run_epoch(
 
             step_metrics = dict(update.losses)
 
-            step_metrics.update(
-                collect_context_parameter_metrics(
-                    components.models.generator
+            if update.metric_schedule.model:
+                step_metrics.update(
+                    collect_context_parameter_metrics(
+                        components.models.generator
+                    )
                 )
-            )
 
-            step_metrics.update(
-                collect_generator_output_parameter_metrics(
-                    components.models.generator
+            if update.metric_schedule.detailed:
+                step_metrics.update(
+                    collect_generator_output_parameter_metrics(
+                        components.models.generator
+                    )
                 )
-            )
 
-            step_metrics.update(
-                get_vocoder_learning_rates(
-                    components
+            if update.metric_schedule.metadata:
+                step_metrics.update(
+                    sampling_metrics(
+                        microbatches
+                    )
                 )
-            )
 
-            step_metrics.update(
-                sampling_metrics(
-                    microbatches
+                step_metrics.update(
+                    augmentation_metrics(
+                        microbatches
+                    )
                 )
-            )
-
-            step_metrics.update(
-                augmentation_metrics(
-                    microbatches
-                )
-            )
 
             averaged_metrics, latest_metrics = split_logging_metrics(step_metrics)
+            pending_latest_metrics.update({
+                name: (
+                    value.detach()
+                    if isinstance(value, torch.Tensor)
+                    else value
+                )
+                for name, value in latest_metrics.items()
+            })
 
-            runtime.metric_accumulator.update(averaged_metrics)
+            core_gpu_metrics, sparse_gpu_metrics, cpu_metrics = route_metrics(averaged_metrics)
+
+            runtime.core_metric_accumulator.update(core_gpu_metrics)
+            runtime.sparse_metric_accumulator.update(sparse_gpu_metrics)
+            runtime.cpu_metric_accumulator.update(cpu_metrics)
 
         except FloatingPointError as exc:
             emergency_path = (
@@ -451,50 +469,96 @@ def run_epoch(
                 max_batches=runtime.config.validation.max_batches,
             )
 
-        if runtime.writer is not None and should_run(step, config.logging.log_every_steps):
-            (
-                interval_means,
-                interval_maxima,
-                interval_count,
-            ) = runtime.metric_accumulator.flush()
+        if should_run(
+                step,
+                config.logging.log_every_steps,
+        ):
+            core_means, core_maxima, core_count = (
+                runtime.core_metric_accumulator.flush()
+            )
 
-            for key, value in interval_means.items():
-                runtime.writer.add_scalar(
-                    key,
-                    value,
-                    step,
-                )
+            sparse_means, sparse_maxima, sparse_count = (
+                runtime.sparse_metric_accumulator.flush()
+            )
+
+            cpu_means, cpu_maxima, cpu_count = (
+                runtime.cpu_metric_accumulator.flush()
+            )
+
+            assert_disjoint_metric_keys(
+                core_means,
+                sparse_means,
+                cpu_means,
+            )
+
+            assert_disjoint_metric_keys(
+                core_maxima,
+                sparse_maxima,
+                cpu_maxima,
+            )
+
+            interval_means = {
+                **core_means,
+                **sparse_means,
+                **cpu_means,
+            }
+
+            interval_maxima = {
+                **core_maxima,
+                **sparse_maxima,
+                **cpu_maxima,
+            }
 
             latest_cpu = materialize_metrics(
-                latest_metrics
+                pending_latest_metrics
             )
 
-            for name, value in latest_cpu.items():
+            if runtime.writer is not None:
+                for name, value in interval_means.items():
+                    runtime.writer.add_scalar(
+                        name,
+                        value,
+                        step,
+                    )
+
+                for name, value in latest_cpu.items():
+                    runtime.writer.add_scalar(
+                        name,
+                        value,
+                        step,
+                    )
+
                 runtime.writer.add_scalar(
-                    name,
-                    value,
+                    "logging/core_observations",
+                    core_count,
                     step,
                 )
 
-            runtime.writer.add_scalar(
-                "logging/window_count",
-                interval_count,
-                step,
-            )
+                runtime.writer.add_scalar(
+                    "logging/sparse_observations",
+                    sparse_count,
+                    step,
+                )
 
-            log_interval_maxima(
-                writer=runtime.writer,
-                maxima=interval_maxima,
-                global_step=step,
-            )
+                runtime.writer.add_scalar(
+                    "logging/cpu_observations",
+                    cpu_count,
+                    step,
+                )
 
-            progress.set_postfix(
-                {
-                    "G": f"{interval_means.get('loss_g_total', 0.0):.2f}",
-                    "D": f"{interval_means.get('loss_d_total', 0.0):.3f}",
-                    "MR": f"{interval_means.get('loss_g_mrstft', 0.0):.3f}",
-                }
-            )
+                log_interval_maxima(
+                    writer=runtime.writer,
+                    maxima=interval_maxima,
+                    global_step=step,
+                )
+
+            pending_latest_metrics.clear()
+
+            progress.set_postfix({
+                "G": f"{interval_means.get('loss_g_total', 0.0):.2f}",
+                "D": f"{interval_means.get('loss_d_total', 0.0):.3f}",
+                "MR": f"{interval_means.get('loss_g_mrstft', 0.0):.3f}",
+            })
 
         if should_run(step, config.logging.save_every_steps):
             save_scheduled_checkpoints(

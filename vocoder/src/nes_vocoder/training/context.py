@@ -7,9 +7,11 @@ from typing import Any
 import torch
 from torch.utils.data import DataLoader
 
-from vocoder.src.nes_vocoder.config.schema import VocoderExperimentConfig
+from vocoder.src.nes_vocoder.config.schema import VocoderExperimentConfig, MetricCollectionConfig
 from vocoder.src.nes_vocoder.losses.objective import VocoderLossBundle
-from vocoder.src.nes_vocoder.training.metrics import ScalarMetricAccumulator, TensorMetricAccumulator
+from vocoder.src.nes_vocoder.training.metric_schedule import MetricCollectionSchedule
+from vocoder.src.nes_vocoder.training.metrics import ScalarMetricAccumulator, TensorMetricAccumulator, \
+    VectorMetricAccumulator
 from vocoder.src.nes_vocoder.training.step import (
     VocoderModels,
     VocoderOptimizers,
@@ -59,12 +61,17 @@ class TrainingRuntime:
     device: torch.device
     paths: RunPaths
     components: TrainingComponents
+
     train_loader: DataLoader
     validation_loader: DataLoader
     overfit_batches: list[dict] | None
+
     writer: Any
     stop_controller: Any
 
-    metric_accumulator: TensorMetricAccumulator
+    core_metric_accumulator: VectorMetricAccumulator
+    sparse_metric_accumulator: TensorMetricAccumulator
+    cpu_metric_accumulator: ScalarMetricAccumulator
+
     resumed_from_checkpoint: bool = False
 
