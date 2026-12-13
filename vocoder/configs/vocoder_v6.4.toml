@@ -14,6 +14,7 @@ cqt_bins = 231
 bins_per_octave = 24
 fmin = 27.5
 segment_frames = 128
+loss_context_frames = 64
 
 train_windows_per_track = 8
 validation_windows_per_track = 5

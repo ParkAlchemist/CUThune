@@ -314,10 +314,10 @@ class MultiResolutionSTFTLoss(nn.Module):
                 relative_regime_weight,
                 floor_activation_fraction,
             ) = loss_func(
-                fake_audio,
-                real_audio,
-                supervision_start_sample,
-                supervision_end_sample,
+                fake_audio=fake_audio,
+                real_audio=real_audio,
+                supervision_start_sample=supervision_start_sample,
+                supervision_end_sample=supervision_end_sample,
             )
 
             resolution_outputs.append(

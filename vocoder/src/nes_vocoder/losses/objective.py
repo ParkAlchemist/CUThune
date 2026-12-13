@@ -277,11 +277,38 @@ def compute_vocoder_generator_loss(
     fake_audio: torch.Tensor,
     real_audio: torch.Tensor,
     loss_bundle: VocoderLossBundle,
+    *,
+    spectral_prediction: torch.Tensor | None = None,
+    spectral_target: torch.Tensor | None = None,
+    supervision_start_sample: int | None = None,
+    supervision_end_sample: int | None = None,
 ) -> VocoderGeneratorLossOutput:
     """
     Computes full generator loss
     """
     cfg = loss_bundle.config
+
+    context_arguments = (
+        spectral_prediction,
+        spectral_target,
+        supervision_start_sample,
+        supervision_end_sample,
+    )
+
+    if all(value is None for value in context_arguments):
+        spectral_prediction = fake_audio
+        spectral_target = real_audio
+
+    elif any(value is None for value in context_arguments):
+        raise ValueError(
+            f"Context-aware spectral supervision requires both extended "
+            f"waveforms and both supervision boundaries."
+        )
+
+    if spectral_prediction.shape != spectral_target.shape:
+        raise ValueError(
+            f"Spectral prediction and target shapes differ."
+        )
 
     #------------------Raw losses-------------------
 
@@ -315,8 +342,10 @@ def compute_vocoder_generator_loss(
     )
 
     mrstft_output = loss_bundle.mrstft_loss(
-        fake_audio,
-        real_audio,
+        spectral_prediction,
+        spectral_target,
+        supervision_start_sample=supervision_start_sample,
+        supervision_end_sample=supervision_end_sample,
     )
 
     loss_mrstft_raw = mrstft_output.total
@@ -404,8 +433,10 @@ def compute_vocoder_generator_loss(
         loss_cqt_raw = fake_audio.new_zeros(())
     else:
         cqt_output = loss_bundle.cqt_consistency_loss(
-            fake_audio,
-            real_audio,
+            spectral_prediction,
+            spectral_target,
+            supervision_start_sample=supervision_start_sample,
+            supervision_end_sample=supervision_end_sample,
         )
 
         loss_cqt_raw = cqt_output.total

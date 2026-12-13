@@ -518,7 +518,7 @@ class ResolutionDiscriminator(nn.Module):
             else:
                 raise ValueError(f"Unknown compression type: {compression}")
 
-        return magnitude.unsqueeze(1)
+        return magnitude.unsqueeze(1).to(device=waveform.device, dtype=original_dtype)
 
     def forward(
             self,

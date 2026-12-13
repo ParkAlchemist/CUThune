@@ -33,7 +33,7 @@ def crop_spectral_supervision(
             "hop_length must be positive."
         )
 
-    if not 0 <= start_sample < end_sample <= waveform_length:
+    if not (0 <= start_sample < end_sample <= waveform_length):
         raise ValueError(
             "Invalid supervision interval: "
             f"[{start_sample}, {end_sample}) "
