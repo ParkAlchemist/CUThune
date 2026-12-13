@@ -3,6 +3,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+import torch
+
 AVERAGED_METRIC_PREFIXES = (
     "loss_",
     "discriminator_health/",
@@ -14,7 +16,10 @@ AVERAGED_METRIC_PREFIXES = (
     "rms_embedding/",
     "conditioning/",
     "sampling/",
-    "validation/",
+    "augmentation/",
+    "decoder_film/",
+    "rail_occupancy/",
+    "cqt/",
 )
 LATEST_METRIC_PREFIXES = (
     "learning_rate_",
@@ -51,28 +56,29 @@ def should_average_metric(
 
 
 def split_logging_metrics(
-        metrics: dict[str, float],
-) -> tuple[dict[str, float], dict[str, float]]:
-    averaged: dict[str, float] = {}
-    latest: dict[str, float] = {}
+    metrics: dict[str, torch.Tensor | float],
+) -> tuple[
+    dict[str, torch.Tensor | float],
+    dict[str, torch.Tensor | float],
+]:
+    averaged = {}
+    latest = {}
 
     for name, value in metrics.items():
         if should_average_metric(name):
-            averaged[name] = float(value)
+            averaged[name] = value
         else:
-            latest[name] = float(value)
+            latest[name] = value
 
     return averaged, latest
 
 
 def log_interval_maxima(
-        *,
-        writer,
-        accumulator: ScalarMetricAccumulator,
-        global_step: int,
+    *,
+    writer,
+    maxima: dict[str, float],
+    global_step: int,
 ) -> None:
-    maxima = accumulator.maximums()
-
     for metric_name in CRITICAL_MAXIMUM_METRICS:
         if metric_name not in maxima:
             continue
@@ -123,3 +129,110 @@ class ScalarMetricAccumulator:
         self.sums.clear()
         self.counts.clear()
         self.maxima.clear()
+
+
+@dataclass
+class TensorMetricAccumulator:
+    device: torch.device
+    sums: dict[str, torch.Tensor] = field(default_factory=dict)
+    maxima: dict[str, torch.Tensor] = field(default_factory=dict)
+    counts: dict[str, int] = field(default_factory=dict)
+
+    @torch.no_grad()
+    def update(
+        self,
+        metrics: dict[str, torch.Tensor | float],
+    ) -> None:
+        for name, value in metrics.items():
+            if isinstance(value, torch.Tensor):
+                if value.numel() != 1:
+                    raise ValueError(
+                        f"Metric {name!r} must be scalar, "
+                        f"got {tuple(value.shape)}."
+                    )
+
+                metric = value.detach().to(
+                    device=self.device,
+                    dtype=torch.float32,
+                ).reshape(())
+
+            else:
+                metric = torch.tensor(
+                    float(value),
+                    device=self.device,
+                    dtype=torch.float32,
+                )
+
+            if name not in self.sums:
+                self.sums[name] = metric.clone()
+                self.maxima[name] = metric.clone()
+                self.counts[name] = 1
+                continue
+
+            self.sums[name].add_(metric)
+
+            torch.maximum(
+                self.maxima[name],
+                metric,
+                out=self.maxima[name],
+            )
+
+            self.counts[name] += 1
+
+    @torch.no_grad()
+    def flush(
+        self,
+    ) -> tuple[
+        dict[str, float],
+        dict[str, float],
+        int,
+    ]:
+        if not self.sums:
+            return {}, {}, 0
+
+        names = list(self.sums)
+
+        means = torch.stack(
+            [self.sums[name] / self.counts[name] for name in names]
+        )
+
+        maxima = torch.stack(
+            [self.maxima[name] for name in names]
+        )
+
+        values = torch.stack(
+            (means, maxima),
+            dim=0,
+        ).cpu()
+
+        mean_values = values[0].tolist()
+        maximum_values = values[1].tolist()
+
+        mean_result = dict(zip(names, mean_values))
+        maximum_result = dict(zip(names, maximum_values))
+
+        maximum_count = max(
+            self.counts.values(),
+            default=0,
+        )
+
+        self.reset()
+
+        return (
+            mean_result,
+            maximum_result,
+            maximum_count,
+        )
+
+    def maximum_count(self) -> int:
+        return max(
+            self.counts.values(),
+            default=0,
+        )
+
+    def reset(self) -> None:
+        self.sums.clear()
+        self.maxima.clear()
+        self.counts.clear()
+
+

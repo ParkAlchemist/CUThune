@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from typing import TypeVar
 
+import torch
 
 T = TypeVar("T")
 
@@ -30,25 +31,27 @@ def accumulation_windows(
 
 
 def average_loss_dicts(
-    loss_dicts: list[dict[str, float]],
-) -> dict[str, float]:
+    loss_dicts: list[dict[str, torch.Tensor | float]],
+) -> dict[str, torch.Tensor | float]:
     if not loss_dicts:
-        raise ValueError(
-            "Cannot average an empty collection of losses."
-        )
+        return {}
 
-    expected_keys = set(loss_dicts[0])
+    sums: dict[str, torch.Tensor | float] = {}
+    counts: dict[str, int] = {}
 
-    for index, losses in enumerate(loss_dicts[1:], start=1):
-        if set(losses) != expected_keys:
-            raise ValueError(
-                "Micro-step loss dictionaries contain different "
-                f"keys at index {index}."
-            )
+    for loss_dict in loss_dicts:
+        for name, value in loss_dict.items():
+            metric = value.detach() if isinstance(value, torch.Tensor) else float(value)
+
+            if name not in sums:
+                sums[name] = metric
+                counts[name] = 1
+            else:
+                sums[name] = sums[name] + metric
+                counts[name] += 1
 
     return {
-        key: sum(losses[key] for losses in loss_dicts)
-        / len(loss_dicts)
-        for key in expected_keys
+        name: value / counts[name]
+        for name, value in sums.items()
     }
 

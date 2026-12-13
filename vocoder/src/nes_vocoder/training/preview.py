@@ -11,6 +11,9 @@ from matplotlib import pyplot as plt
 
 from vocoder.src.nes_vocoder.eval.vocoder_diagnostics import create_diagnostic_figure, audio_to_cqt_norm, \
     audio_to_stft_db
+from vocoder.src.nes_vocoder.training.supervision import (
+    build_extended_supervision,
+)
 
 
 def tensor_to_audio_np(x: torch.Tensor) -> np.ndarray:
@@ -42,6 +45,32 @@ def save_metadata(
         ),
         encoding="utf-8",
     )
+
+
+def crop_preview_spectral_features(
+    features: np.ndarray,
+    *,
+    hop_length: int,
+    start_sample: int,
+    end_sample: int,
+) -> np.ndarray:
+    """
+    Crop centered spectral features to the supervision region.
+
+    Expected shape:
+        [frequency_bins, frames]
+    """
+    start_frame = (start_sample + hop_length - 1) // hop_length
+    end_frame = (end_sample + hop_length - 1) // hop_length
+
+    if not (0 <= start_frame < end_frame <= features.shape[-1]):
+        raise ValueError(
+            "Invalid preview spectral crop: "
+            f"[{start_frame}, {end_frame}) "
+            f"for {features.shape[-1]} frames."
+        )
+
+    return features[..., start_frame:end_frame]
 
 
 @torch.no_grad()
@@ -86,6 +115,12 @@ def export_preview_wavs(
                 device,
                 non_blocking=True,
             )
+            real_audio_extended = batch["audio_extended"].to(
+                device,
+                non_blocking=True,
+            )
+            supervision_start_sample = batch["supervision_start_sample"]
+            supervision_end_sample = batch["supervision_end_sample"]
 
             with torch.amp.autocast(
                 device_type=device.type,
@@ -96,6 +131,14 @@ def export_preview_wavs(
                 ),
             ):
                 fake_audio = generator(cqt, rms_envelope)
+
+            supervision = build_extended_supervision(
+                prediction=fake_audio,
+                target=real_audio,
+                extended_target=real_audio_extended,
+                start_sample=supervision_start_sample,
+                end_sample=supervision_end_sample,
+            )
 
             batch_size = int(cqt.shape[0])
             source_paths = batch.get(
@@ -113,6 +156,11 @@ def export_preview_wavs(
                 fake_np = tensor_to_audio_np(
                     fake_audio[item_index:item_index + 1]
                 )
+
+                real_extended_np = supervision.target[item_index, 0].detach().cpu().float().numpy()
+                fake_extended_np = supervision.prediction[item_index, 0].detach().cpu().float().numpy()
+                start_sample = supervision.start_sample
+                end_sample = supervision.end_sample
 
                 prefix = f"sample_{written:04d}"
 
@@ -161,49 +209,92 @@ def export_preview_wavs(
                         "rms_conditioning_max": float(
                             rms_envelope[item_index].detach().float().max().cpu()
                         ),
+                        "loss_context_enabled": start_sample > 0,
+                        "supervision_start_sample": start_sample,
+                        "supervision_end_sample": end_sample,
+                        "extended_samples": int(fake_extended_np.shape[-1]),
+                        "context_left_valid_samples": int(
+                            batch["context_left_valid_samples"][item_index]
+                        ),
+                        "context_right_valid_samples": int(
+                            batch["context_right_valid_samples"][item_index]
+                        ),
                     },
+                )
+
+                real_cqt_extended = audio_to_cqt_norm(
+                    y=real_extended_np,
+                    sample_rate=sample_rate,
+                    hop_length=hop_length,
+                    n_bins=cqt_bins,
+                    bins_per_octave=bins_per_octave,
+                    fmin_hz=fmin,
+                )
+
+                fake_cqt_extended = audio_to_cqt_norm(
+                    y=fake_extended_np,
+                    sample_rate=sample_rate,
+                    hop_length=hop_length,
+                    n_bins=cqt_bins,
+                    bins_per_octave=bins_per_octave,
+                    fmin_hz=fmin,
+                )
+
+                real_cqt_center = crop_preview_spectral_features(
+                    real_cqt_extended,
+                    hop_length=hop_length,
+                    start_sample=start_sample,
+                    end_sample=end_sample,
+                )
+
+                fake_cqt_center = crop_preview_spectral_features(
+                    fake_cqt_extended,
+                    hop_length=hop_length,
+                    start_sample=start_sample,
+                    end_sample=end_sample,
+                )
+
+                real_stft_extended = audio_to_stft_db(
+                    y=real_extended_np,
+                    sample_rate=sample_rate,
+                    n_fft=1024,
+                    hop_length=hop_length,
+                )
+
+                fake_stft_extended = audio_to_stft_db(
+                    y=fake_extended_np,
+                    sample_rate=sample_rate,
+                    n_fft=1024,
+                    hop_length=hop_length,
+                )
+
+                real_stft_center = crop_preview_spectral_features(
+                    real_stft_extended,
+                    hop_length=hop_length,
+                    start_sample=start_sample,
+                    end_sample=end_sample,
+                )
+
+                fake_stft_center = crop_preview_spectral_features(
+                    fake_stft_extended,
+                    hop_length=hop_length,
+                    start_sample=start_sample,
+                    end_sample=end_sample,
                 )
 
                 figure = create_diagnostic_figure(
                     conditioning_cqt=cqt[item_index].detach().float().cpu().numpy(),
-                    real_cqt=audio_to_cqt_norm(
-                        y=real_np,
-                        sample_rate=sample_rate,
-                        hop_length=hop_length,
-                        n_bins=cqt_bins,
-                        bins_per_octave=bins_per_octave,
-                        fmin_hz=fmin,
-                    ),
-                    fake_cqt=audio_to_cqt_norm(
-                        y=fake_np,
-                        sample_rate=sample_rate,
-                        hop_length=hop_length,
-                        n_bins=cqt_bins,
-                        bins_per_octave=bins_per_octave,
-                        fmin_hz=fmin,
-                    ),
-                    real_stft=audio_to_stft_db(
-                        y=real_np,
-                        sample_rate=sample_rate,
-                        n_fft=1024,
-                        hop_length=hop_length,
-                    ),
-                    fake_stft=audio_to_stft_db(
-                        y=fake_np,
-                        sample_rate=sample_rate,
-                        n_fft=1024,
-                        hop_length=hop_length,
-                    ),
+                    real_cqt=real_cqt_center,
+                    fake_cqt=fake_cqt_center,
+                    real_stft=real_stft_center,
+                    fake_stft=fake_stft_center,
                     real_audio=real_np,
                     fake_audio=fake_np,
                     sample_rate=sample_rate,
                     title=f"Vocoder preview sample {written:04d}",
                 )
 
-                if (
-                        writer is not None
-                        and global_step is not None
-                ):
+                if writer is not None and global_step is not None:
                     tag = f"preview/sample_{written:04d}"
 
                     writer.add_figure(
@@ -229,6 +320,29 @@ def export_preview_wavs(
                         ).unsqueeze(0),
                         global_step = global_step,
                         sample_rate = sample_rate,
+                    )
+
+                    spliced_audio = fake_extended_np.copy()
+
+                    # Only normalize the exported copy if needed.
+                    peak = float(np.max(np.abs(spliced_audio)))
+
+                    if peak > 1.0:
+                        spliced_audio = spliced_audio / peak * 0.95
+
+                    sf.write(
+                        preview_dir / f"{prefix}_spliced.wav",
+                        spliced_audio.astype(np.float32),
+                        sample_rate,
+                    )
+
+                    writer.add_audio(
+                        f"{tag}/spliced",
+                        torch.from_numpy(
+                            spliced_audio.astype(np.float32)
+                        ).unsqueeze(0),
+                        global_step=global_step,
+                        sample_rate=sample_rate,
                     )
                 else:
                     plt.close(figure) \

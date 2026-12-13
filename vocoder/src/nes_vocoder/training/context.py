@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader
 
 from vocoder.src.nes_vocoder.config.schema import VocoderExperimentConfig
 from vocoder.src.nes_vocoder.losses.objective import VocoderLossBundle
-from vocoder.src.nes_vocoder.training.metrics import ScalarMetricAccumulator
+from vocoder.src.nes_vocoder.training.metrics import ScalarMetricAccumulator, TensorMetricAccumulator
 from vocoder.src.nes_vocoder.training.step import (
     VocoderModels,
     VocoderOptimizers,
@@ -65,6 +65,6 @@ class TrainingRuntime:
     writer: Any
     stop_controller: Any
 
-    metric_accumulator: ScalarMetricAccumulator
+    metric_accumulator: TensorMetricAccumulator
     resumed_from_checkpoint: bool = False
 

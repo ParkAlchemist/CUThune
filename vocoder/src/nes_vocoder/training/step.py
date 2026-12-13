@@ -13,6 +13,7 @@ from vocoder.src.nes_vocoder.training.logging import (
     discriminator_health_metrics, waveform_diagnostic_metrics, rms_embedding_metrics, film_metrics,
 )
 from vocoder.src.nes_vocoder.models.generator import GeneratorForwardOutput
+from vocoder.src.nes_vocoder.training.supervision import build_extended_supervision
 
 
 @dataclass
@@ -29,7 +30,7 @@ class VocoderOptimizers:
 
 @dataclass
 class VocoderMicroStepResult:
-    losses: dict[str, float]
+    losses: dict[str, torch.Tensor | float]
     batch_size: int
 
 
@@ -51,7 +52,7 @@ def zero_vocoder_gradients(
 
 
 def require_finite(name: str, tensor: torch.Tensor) -> None:
-    if not bool(torch.isfinite(tensor.detach()).all()):
+    if not bool(torch.isfinite(tensor.detach())):
         raise FloatingPointError(
             f"Non-finite tensor detected: {name}"
         )
@@ -77,6 +78,9 @@ def vocoder_train_micro_step(
     cqt = batch["cqt"].to(device, non_blocking=True)
     rms_envelope = batch["rms_envelope"].to(device, non_blocking=True)
     real_audio = batch["audio"].to(device, non_blocking=True)
+    real_audio_extended = batch["audio_extended"].to(device, non_blocking=True)
+    supervision_start_sample = batch["supervision_start_sample"]
+    supervision_end_sample = batch["supervision_end_sample"]
 
     autocast_dtype = {"float16": torch.float16, "float32": torch.float32, "bfloat16": torch.bfloat16}[dtype]
     autocast_enabled = (use_amp and device.type == "cuda")
@@ -152,6 +156,14 @@ def vocoder_train_micro_step(
             rms_diag = generator_output.rms_embedding
             film_diag = generator_output.decoder_film
 
+            extended_supervision = build_extended_supervision(
+                prediction=fake_audio_for_g,
+                target=real_audio,
+                extended_target=real_audio_extended,
+                start_sample=supervision_start_sample,
+                end_sample=supervision_end_sample,
+            )
+
             discriminator_outputs_g = discriminator(
                 real_audio.float(),
                 fake=fake_audio_for_g.float(),
@@ -162,6 +174,10 @@ def vocoder_train_micro_step(
                 fake_audio=fake_audio_for_g.float(),
                 real_audio=real_audio.float(),
                 loss_bundle=loss_bundle,
+                spectral_prediction=extended_supervision.prediction,
+                spectral_target=extended_supervision.target,
+                supervision_start_sample=extended_supervision.start_sample,
+                supervision_end_sample=extended_supervision.end_sample,
             )
 
         generator_backward_loss = generator_losses.total / loss_divisor
@@ -180,22 +196,6 @@ def vocoder_train_micro_step(
     losses.update(discriminator_loss_metrics(discriminator_losses))
 
     losses.update(health_metrics)
-
-    losses.update(
-        discriminator_branch_metrics(
-            discriminator_outputs_d,
-            mpd_periods=tuple(
-                models.discriminator.config.mpd.periods
-            ),
-            mrd_resolutions=tuple(
-                tuple(resolution) for resolution in models.discriminator.config.mrd.resolutions
-            ),
-        )
-    )
-
-    fake_detached = (
-        fake_audio_for_g.detach().float()
-    )
 
     losses.update(
         waveform_diagnostic_metrics(
@@ -219,15 +219,39 @@ def vocoder_train_micro_step(
         )
     )
 
+    losses["supervision/context_samples"] = float(
+        extended_supervision.start_sample
+    )
+
+    losses["supervision/center_samples"] = float(
+        extended_supervision.end_sample
+        - extended_supervision.start_sample
+    )
+
+    losses["supervision/extended_samples"] = float(
+        extended_supervision.target.shape[-1]
+    )
+
     return VocoderMicroStepResult(losses=losses, batch_size=int(cqt.shape[0]))
 
 
-def gradients_are_finite(module: torch.nn.Module) -> bool:
-    return all(
-        param.grad is None
-        or bool(torch.isfinite(param.grad).all())
-        for param in module.parameters()
-    )
+def gradients_are_finite(
+    module: nn.Module,
+) -> bool:
+    gradients = [parameter.grad for parameter in module.parameters() if parameter.grad is not None]
+
+    if not gradients:
+        return True
+
+    device = gradients[0].device
+
+    finite = torch.ones((), device=device, dtype=torch.bool)
+
+    for gradient in gradients:
+        finite = finite & torch.isfinite(gradient).all()
+
+    return bool(finite.item())
+
 
 
 def finish_vocoder_optimizer_step(
@@ -238,10 +262,10 @@ def finish_vocoder_optimizer_step(
     use_amp: bool = False,
     grad_clip_generator: float | None = None,
     grad_clip_discriminator: float | None = None,
-) -> dict[str, float | None]:
+) -> dict[str, torch.Tensor | float | None]:
 
-    generator_grad_norm = 0.0
-    discriminator_grad_norm = 0.0
+    generator_grad_norm: torch.Tensor | float = 0.0
+    discriminator_grad_norm: torch.Tensor | float = 0.0
 
     amp_enabled = scaler is not None and use_amp
 
@@ -306,9 +330,7 @@ def finish_vocoder_optimizer_step(
             max_norm=grad_clip_generator,
             error_if_nonfinite=True,
         )
-        generator_grad_norm = float(
-            generator_grad_norm_tensor.detach().cpu()
-        )
+        generator_grad_norm = generator_grad_norm_tensor.detach()
 
     if grad_clip_discriminator is not None:
         discriminator_grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
@@ -316,9 +338,7 @@ def finish_vocoder_optimizer_step(
             max_norm=grad_clip_discriminator,
             error_if_nonfinite=True,
         )
-        discriminator_grad_norm = float(
-            discriminator_grad_norm_tensor.detach().cpu()
-        )
+        discriminator_grad_norm = discriminator_grad_norm_tensor.detach()
 
     if amp_enabled:
         scaler.step(optimizers.discriminator)
@@ -339,9 +359,7 @@ def finish_vocoder_optimizer_step(
         "optimizer_step_skipped": 0.0,
         "generator_grad_finite": 1.0,
         "discriminator_grad_finite": 1.0,
-        "amp_scale": (
-            float(scaler.get_scale()) if amp_enabled else None
-        ),
+        "amp_scale": float(scaler.get_scale()) if amp_enabled else None,
     }
 
 
@@ -388,11 +406,9 @@ def vocoder_train_step(
 
     losses = dict(micro_result.losses)
 
-    for name, value in (
-        gradient_metrics.items()
-    ):
+    for name, value in gradient_metrics.items():
         if value is not None:
-            losses[name] = float(value)
+            losses[name] = value.detach() if isinstance(value, torch.Tensor) else float(value)
 
     return VocoderMicroStepResult(
         losses=losses,
@@ -401,49 +417,37 @@ def vocoder_train_step(
 
 def parameter_gradient_norm(
     parameter: torch.Tensor | None,
-) -> float | None:
+) -> torch.Tensor | None:
     if parameter is None:
         return None
 
     if parameter.grad is None:
         return None
 
-    gradient = (
-        parameter.grad
-        .detach()
-        .float()
-    )
+    gradient = parameter.grad.detach().float()
 
-    return float(
-        gradient.norm().cpu()
-    )
-
+    return gradient.norm()
 
 def module_parameter_gradient_norm(
     module: nn.Module,
-) -> float | None:
-    squared_norm = 0.0
-    found = False
+) -> torch.Tensor | None:
+    squared_norm: torch.Tensor | None = None
 
     for parameter in module.parameters():
         if parameter.grad is None:
             continue
 
-        gradient = (
-            parameter.grad
-            .detach()
-            .float()
-        )
+        gradient = parameter.grad.detach().float()
+        contribution = gradient.square().sum()
 
-        squared_norm += float(
-            gradient.square().sum().cpu()
-        )
+        if squared_norm is None:
+            squared_norm = contribution
+        else:
+            squared_norm = squared_norm + contribution
 
-        found = True
-
-    if not found:
+    if squared_norm is None:
         return None
 
-    return squared_norm ** 0.5
+    return squared_norm.sqrt()
 
 

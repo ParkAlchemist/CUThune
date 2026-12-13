@@ -5,7 +5,6 @@ import math
 from pathlib import Path
 
 from tqdm import tqdm
-import numpy as np
 import torch
 
 from vocoder.src.nes_vocoder.training.accumulation import average_loss_dicts, accumulation_windows
@@ -25,7 +24,7 @@ from vocoder.src.nes_vocoder.training.validation import run_validation
 
 @dataclass
 class OptimizerUpdateResult:
-    losses: dict[str, float]
+    losses: dict[str, torch.Tensor | float]
     samples_processed: int
     microbatches_processed: int
 
@@ -40,6 +39,44 @@ def amp_dtype_from_name(name: str) -> torch.dtype:
     raise ValueError(
         f"Unsupported AMP dtype: {name!r}"
     )
+
+
+def require_finite_metrics(
+    metrics: dict[str, torch.Tensor | float],
+    *,
+    device: torch.device,
+) -> None:
+    finite = torch.ones(
+        (),
+        device=device,
+        dtype=torch.bool,
+    )
+
+    for name, value in metrics.items():
+        if isinstance(value, torch.Tensor):
+            if value.numel() != 1:
+                raise ValueError(
+                    f"Metric {name!r} must be scalar, "
+                    f"got {tuple(value.shape)}."
+                )
+
+            metric = value.detach()
+
+            if metric.device != device:
+                metric = metric.to(device)
+
+            finite = finite & torch.isfinite(metric).all()
+
+        else:
+            if not math.isfinite(float(value)):
+                raise FloatingPointError(
+                    f"Non-finite CPU metric: {name}"
+                )
+
+    if not bool(finite.item()):
+        raise FloatingPointError(
+            "Non-finite diagnostic metric detected."
+        )
 
 
 def perform_optimizer_update(
@@ -71,7 +108,7 @@ def perform_optimizer_update(
 
     state.accumulation_in_progress = True
 
-    micro_losses: list[dict[str, float]] = []
+    micro_losses: list[dict[str, torch.Tensor | float]] = []
     samples_processed = 0
 
     try:
@@ -87,43 +124,39 @@ def perform_optimizer_update(
                 loss_divisor=accumulation_size,
             )
 
-            if not all(
-                np.isfinite(value)
-                for value in result.losses.values()
-            ):
-                raise FloatingPointError(
-                    "Non-finite micro-step loss before optimizer "
-                    f"update {next_global_step}: {result.losses}"
-                )
+            require_finite_metrics(
+                result.losses,
+                device=device,
+            )
 
-            micro_losses.append(result.losses)
+            micro_losses.append(
+                result.losses
+            )
+
             samples_processed += result.batch_size
 
-        losses = average_loss_dicts(micro_losses)
-
-        grad_metrics = finish_vocoder_optimizer_step(
-            models=components.models,
-            optimizers=optimizers,
-            scaler=(
-                components.scaler
-                if use_amp
-                else None
-            ),
-            use_amp=use_amp,
-            grad_clip_generator=(
-                config.training.grad_clip_generator
-            ),
-            grad_clip_discriminator=(
-                config.training.grad_clip_discriminator
-            ),
+        losses = average_loss_dicts(
+            micro_losses
         )
 
-        step_vocoder_schedulers(
-            components=components,
-            generator_config=config.scheduler_generator,
-            discriminator_config=config.scheduler_discriminator,
-            interval="optimizer_step"
+        grad_metrics = (
+            finish_vocoder_optimizer_step(
+                models=components.models,
+                optimizers=optimizers,
+                scaler=components.scaler if use_amp else None,
+                use_amp=use_amp,
+                grad_clip_generator=config.training.grad_clip_generator,
+                grad_clip_discriminator=config.training.grad_clip_discriminator,
+            )
         )
+
+        if grad_metrics.get("optimizer_step_skipped", 0.0) == 0.0:
+            step_vocoder_schedulers(
+                components=components,
+                generator_config=config.scheduler_generator,
+                discriminator_config=config.scheduler_discriminator,
+                interval="optimizer_step",
+            )
 
     except Exception:
         optimizers.generator.zero_grad(set_to_none=True)
@@ -134,8 +167,14 @@ def perform_optimizer_update(
         state.accumulation_in_progress = False
 
     for key, value in grad_metrics.items():
-        if value is not None:
-            losses[key] = float(value)
+        if value is None:
+            continue
+
+        losses[key] = value.detach() if isinstance(value, torch.Tensor) else float(value)
+
+    losses["samples_in_update"] = float(samples_processed)
+    losses["microbatches_in_update"] = float(accumulation_size)
+    losses["use_amp"] = float(use_amp)
 
     state.global_step = next_global_step
     state.micro_step += accumulation_size
@@ -145,14 +184,6 @@ def perform_optimizer_update(
         * config.data.segment_frames
         * config.data.hop_length
     )
-
-    losses["samples_in_update"] = float(
-        samples_processed
-    )
-    losses["microbatches_in_update"] = float(
-        accumulation_size
-    )
-    losses["use_amp"] = float(use_amp)
 
     losses.update(get_vocoder_learning_rates(components))
 
@@ -205,6 +236,74 @@ def save_scheduled_checkpoints(
         config=config,
     )
     state.latest_checkpoint = str(latest_path)
+
+
+from collections import defaultdict
+import math
+
+import torch
+
+
+@torch.no_grad()
+def materialize_metrics(
+    metrics: dict[str, torch.Tensor | float],
+) -> dict[str, float]:
+    """
+    Convert scalar metrics to Python floats.
+
+    CUDA metrics are stacked and transferred to CPU
+    once per device.
+
+    CPU tensors are processed separately.
+
+    No CUDA synchronization occurs until this
+    function is called.
+    """
+    result: dict[str, float] = {}
+
+    device_groups: dict[torch.device, list[tuple[str, torch.Tensor]]] = defaultdict(list)
+
+    for name, value in metrics.items():
+
+        if isinstance(value, torch.Tensor):
+            if value.numel() != 1:
+                raise ValueError(
+                    f"Metric {name!r} must be scalar, "
+                    f"got {tuple(value.shape)}."
+                )
+
+            metric = value.detach().float().reshape(())
+
+            device_groups[metric.device].append((name, metric))
+
+        else:
+            scalar = float(value)
+
+            if not math.isfinite(scalar):
+                raise FloatingPointError(
+                    f"Non-finite metric {name!r}: "
+                    f"{scalar}"
+                )
+
+            result[name] = scalar
+
+    for device, entries in device_groups.items():
+
+        names = [name for name, _ in entries]
+        tensors = [tensor for _, tensor in entries]
+
+        values = torch.stack(tensors).cpu().tolist()
+
+        for name, value in zip(names, values):
+            if not math.isfinite(value):
+                raise FloatingPointError(
+                    f"Non-finite metric {name!r}: "
+                    f"{value}"
+                )
+
+            result[name] = float(value)
+
+    return result
 
 
 def run_epoch(
@@ -352,14 +451,12 @@ def run_epoch(
                 max_batches=runtime.config.validation.max_batches,
             )
 
-        if (
-                runtime.writer is not None
-                and should_run(
-            step,
-            config.logging.log_every_steps,
-        )
-        ):
-            interval_means = runtime.metric_accumulator.means()
+        if runtime.writer is not None and should_run(step, config.logging.log_every_steps):
+            (
+                interval_means,
+                interval_maxima,
+                interval_count,
+            ) = runtime.metric_accumulator.flush()
 
             for key, value in interval_means.items():
                 runtime.writer.add_scalar(
@@ -368,7 +465,11 @@ def run_epoch(
                     step,
                 )
 
-            for name, value in latest_metrics.items():
+            latest_cpu = materialize_metrics(
+                latest_metrics
+            )
+
+            for name, value in latest_cpu.items():
                 runtime.writer.add_scalar(
                     name,
                     value,
@@ -377,30 +478,25 @@ def run_epoch(
 
             runtime.writer.add_scalar(
                 "logging/window_count",
-                runtime.metric_accumulator.maximum_count(),
+                interval_count,
                 step,
             )
 
             log_interval_maxima(
                 writer=runtime.writer,
-                accumulator=runtime.metric_accumulator,
+                maxima=interval_maxima,
                 global_step=step,
             )
 
-            runtime.metric_accumulator.reset()
+            progress.set_postfix(
+                {
+                    "G": f"{interval_means.get('loss_g_total', 0.0):.2f}",
+                    "D": f"{interval_means.get('loss_d_total', 0.0):.3f}",
+                    "MR": f"{interval_means.get('loss_g_mrstft', 0.0):.3f}",
+                }
+            )
 
-        progress.set_postfix(
-            {
-                "G": f"{losses['loss_g_total']:.2f}",
-                "D": f"{losses['loss_d_total']:.3f}",
-                "MR": f"{losses['loss_g_mrstft']:.3f}",
-            }
-        )
-
-        if should_run(
-            step,
-            config.logging.save_every_steps,
-        ):
+        if should_run(step, config.logging.save_every_steps):
             save_scheduled_checkpoints(
                 config=config,
                 paths=runtime.paths,
@@ -408,10 +504,7 @@ def run_epoch(
                 state=state,
             )
 
-        if should_run(
-            step,
-            config.logging.preview_every_steps,
-        ):
+        if should_run(step, config.logging.preview_every_steps):
             preview_path = (
                 runtime.paths.preview_dir
                 / f"step_{step:09d}"
@@ -450,16 +543,20 @@ def run_epoch(
                 f"\nSaved preview WAVs: {preview_path}"
             )
 
-        if should_run(
-            step,
-            config.logging.status_every_steps,
-        ):
+        if should_run(step, config.logging.status_every_steps):
             learning_rates = get_vocoder_learning_rates(runtime.components)
+
+            status_losses = materialize_metrics(
+                {
+                    **losses,
+                    **learning_rates,
+                }
+            )
 
             write_status(
                 paths=runtime.paths,
                 state=state,
-                losses={**losses, **learning_rates},
+                losses=status_losses,
             )
 
         if (

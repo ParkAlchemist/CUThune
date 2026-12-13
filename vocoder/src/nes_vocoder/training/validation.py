@@ -1,11 +1,132 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Any
 
 import torch
 
 from vocoder.src.nes_vocoder.training.context import TrainingRuntime
+from vocoder.src.nes_vocoder.training.supervision import (
+    build_extended_supervision,
+)
+
+
+@torch.no_grad()
+def compute_validation_spectral_metrics(
+    *,
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    batch: dict,
+    loss_bundle,
+    device: torch.device,
+) -> dict[str, float]:
+    """
+    Compare isolated and context-aware spectral reconstruction.
+
+    The returned metrics are unweighted raw losses.
+    """
+    prediction = prediction.float()
+    target = target.float()
+
+    metrics: dict[str, float] = {}
+
+    # Original isolated MR-STFT.
+    isolated_mrstft = loss_bundle.mrstft_loss(
+        prediction,
+        target,
+    )
+
+    metrics["validation/mrstft_isolated"] = float(
+        isolated_mrstft.total.detach().item()
+    )
+
+    # Original isolated CQT.
+    if loss_bundle.cqt_consistency_loss is not None:
+        isolated_cqt = (
+            loss_bundle.cqt_consistency_loss(
+                prediction,
+                target,
+            )
+        )
+
+        metrics["validation/cqt_isolated"] = float(
+            isolated_cqt.total.detach().item()
+        )
+
+    # Extended waveform supplied by the dataset.
+    extended_target = batch[
+        "audio_extended"
+    ].to(
+        device=device,
+        dtype=torch.float32,
+        non_blocking=True,
+    )
+
+    supervision = build_extended_supervision(
+        prediction=prediction,
+        target=target,
+        extended_target=extended_target,
+        start_sample=batch[
+            "supervision_start_sample"
+        ],
+        end_sample=batch[
+            "supervision_end_sample"
+        ],
+    )
+
+    # Context-aware MR-STFT.
+    context_mrstft = loss_bundle.mrstft_loss(
+        supervision.prediction,
+        supervision.target,
+        supervision_start_sample=(
+            supervision.start_sample
+        ),
+        supervision_end_sample=(
+            supervision.end_sample
+        ),
+    )
+
+    metrics["validation/mrstft_context"] = float(
+        context_mrstft.total.detach().item()
+    )
+
+    # Context-aware CQT.
+    if loss_bundle.cqt_consistency_loss is not None:
+        context_cqt = (
+            loss_bundle.cqt_consistency_loss(
+                supervision.prediction,
+                supervision.target,
+                supervision_start_sample=(
+                    supervision.start_sample
+                ),
+                supervision_end_sample=(
+                    supervision.end_sample
+                ),
+            )
+        )
+
+        metrics["validation/cqt_context"] = float(
+            context_cqt.total.detach().item()
+        )
+
+    return metrics
+
+
+def add_context_comparison_ratio(
+    metrics: dict[str, float],
+    *,
+    name: str,
+    eps: float = 1e-8,
+) -> None:
+    isolated_key = f"validation/{name}_isolated"
+    context_key = f"validation/{name}_context"
+
+    if isolated_key not in metrics or context_key not in metrics:
+        return
+
+    isolated = metrics[isolated_key]
+    context = metrics[context_key]
+
+    metrics[f"validation/{name}_context_ratio"] = context / max(isolated, eps)
 
 
 @torch.no_grad()
@@ -25,6 +146,12 @@ def run_validation(
 
     sums: dict[str, float] = defaultdict(float)
     counts: dict[str, int] = defaultdict(int)
+
+    weighted_sums: dict[str, float] = defaultdict(float)
+    sample_counts: dict[str, int] = defaultdict(int)
+
+    processed_batches = 0
+    processed_samples = 0
 
     try:
         for batch_index, batch in enumerate(runtime.validation_loader):
@@ -62,6 +189,14 @@ def run_validation(
 
             fake_audio = output.audio
 
+            spectral_metrics = compute_validation_spectral_metrics(
+                prediction=fake_audio,
+                target=real_audio,
+                batch=batch,
+                loss_bundle=runtime.components.loss_bundle,
+                device=runtime.device,
+            )
+
             batch_metrics = {
                 "validation/output_rms": float(
                     torch.sqrt(fake_audio.float().square().mean() + 1e-8)
@@ -84,6 +219,17 @@ def run_validation(
                 ),
             }
 
+            batch_metrics.update(spectral_metrics)
+
+            batch_size = int(real_audio.shape[0])
+
+            processed_batches += 1
+            processed_samples += batch_size
+
+            for name, value in batch_metrics.items():
+                weighted_sums[name] += float(value) * batch_size
+                sample_counts[name] += batch_size
+
             if output.rms_embedding is not None:
                 batch_metrics["validation/rms_to_cqt_ratio"] = float(
                     output.rms_embedding.to_cqt_ratio.cpu()
@@ -94,17 +240,43 @@ def run_validation(
                 counts[name] += 1
 
         means = {
-            name: total / counts[name]
-            for name, total in sums.items()
-            if counts[name] > 0
+            name: weighted_sums[name] / sample_counts[name]
+            for name in weighted_sums
+            if sample_counts[name] > 0
         }
+
+        means["validation/batches"] = float(processed_batches)
+        means["validation/samples"] = float(processed_samples)
+
+        add_context_comparison_ratio(means, name="mrstft")
+        add_context_comparison_ratio(means, name="cqt")
 
         if runtime.writer is not None:
             for name, value in means.items():
                 runtime.writer.add_scalar(name, value, state.global_step)
 
+        print(
+            "\nValidation complete: "
+            f"step={state.global_step}, "
+            f"batches={processed_batches}, "
+            f"samples={processed_samples}"
+        )
+
+        for name in ("mrstft", "cqt"):
+            isolated = means.get(f"validation/{name}_isolated")
+            context = means.get(f"validation/{name}_context")
+
+            if isolated is not None and context is not None:
+                print(
+                    f"  {name.upper()}: "
+                    f"isolated={isolated:.6f}, "
+                    f"context={context:.6f}, "
+                    f"ratio={context / max(isolated, 1e-8):.4f}"
+                )
+
         return means
     finally:
+
         generator.train(generator_was_training)
         discriminator.train(discriminator_was_training)
 

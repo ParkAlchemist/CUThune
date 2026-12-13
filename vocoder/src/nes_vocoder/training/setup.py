@@ -12,7 +12,7 @@ from vocoder.src.nes_vocoder.training.logging import (
     write_model_manifest,
     write_model_structure,
     write_torchinfo_generator_summary, )
-from vocoder.src.nes_vocoder.training.metrics import ScalarMetricAccumulator
+from vocoder.src.nes_vocoder.training.metrics import ScalarMetricAccumulator, TensorMetricAccumulator
 from vocoder.src.nes_vocoder.training.runtime import build_run_paths, create_run_directories, configure_stop_controller
 
 
@@ -115,7 +115,7 @@ def build_training_runtime(
         config.control
     )
 
-    metric_accumulator = ScalarMetricAccumulator()
+    metric_accumulator = TensorMetricAccumulator(device=device)
 
     return TrainingRuntime(
         config=config,

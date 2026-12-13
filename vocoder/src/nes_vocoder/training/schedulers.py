@@ -71,18 +71,10 @@ def get_optimizer_learning_rate(
 
 def get_vocoder_learning_rates(
     components: TrainingComponents,
-) -> dict[str, float]:
+) -> dict[str, torch.Tensor]:
     return {
-        "learning_rate_generator": (
-            get_optimizer_learning_rate(
-                components.optimizers.generator
-            )
-        ),
-        "learning_rate_discriminator": (
-            get_optimizer_learning_rate(
-                components.optimizers.discriminator
-            )
-        ),
+        "learning_rate_generator": torch.Tensor((get_optimizer_learning_rate(components.optimizers.generator), )),
+        "learning_rate_discriminator": torch.Tensor((get_optimizer_learning_rate(components.optimizers.discriminator), )),
     }
 
 
