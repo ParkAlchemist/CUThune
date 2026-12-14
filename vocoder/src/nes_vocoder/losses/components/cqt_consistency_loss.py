@@ -77,7 +77,7 @@ class CQTLogMagnitudeLoss(nn.Module):
             center=analysis_config.center,
             pad_mode=analysis_config.pad_mode,
             trainable=False,
-            output_format="Magnitude",
+            output_format="Complex",
             verbose=False,
         )
 
@@ -111,22 +111,47 @@ class CQTLogMagnitudeLoss(nn.Module):
             self,
             waveform: torch.Tensor,
     ) -> torch.Tensor:
-        waveform = self._to_2d_audio(waveform).float()
+        waveform = self._to_2d_audio(
+            waveform
+        ).float()
 
-        magnitude = self.cqt(waveform)
+        complex_cqt = self.cqt(waveform)
 
-        if torch.is_complex(magnitude):
-            magnitude = magnitude.abs()
+        if torch.is_complex(complex_cqt):
+            real = complex_cqt.real.float()
+            imag = complex_cqt.imag.float()
 
-        if not torch.isfinite(magnitude).all():
+        elif (
+                complex_cqt.ndim == 4
+                and complex_cqt.shape[-1] == 2
+        ):
+            real = complex_cqt[..., 0].float()
+            imag = complex_cqt[..., 1].float()
+
+        else:
             raise RuntimeError(
-                "CQT magnitude contains non-finite values."
+                "Unexpected CQT output representation: "
+                f"shape={tuple(complex_cqt.shape)}, "
+                f"dtype={complex_cqt.dtype}."
             )
+
+        magnitude_eps = 1e-6
+
+        magnitude = torch.sqrt(
+            real.square()
+            + imag.square()
+            + magnitude_eps ** 2
+        )
 
         if magnitude.ndim != 3:
             raise RuntimeError(
-                "Expected CQT magnitude [B, F, T], "
-                f"got {tuple(magnitude.shape)}"
+                "Expected CQT magnitude [B,F,T], "
+                f"got {tuple(magnitude.shape)}."
+            )
+
+        if not bool(torch.isfinite(magnitude).all()):
+            raise RuntimeError(
+                "CQT magnitude contains non-finite values."
             )
 
         return magnitude

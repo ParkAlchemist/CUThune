@@ -99,7 +99,11 @@ def export_preview_wavs(
     try:
         written = 0
         for batch in preview_batches:
-            cqt = batch["cqt_extended"].to(
+            cqt_extended = batch["cqt_extended"].to(
+                device,
+                non_blocking=True,
+            )
+            cqt = batch["cqt"].to(
                 device,
                 non_blocking=True,
             )
@@ -131,7 +135,7 @@ def export_preview_wavs(
                     and device.type == "cuda"
                 ),
             ):
-                fake_audio = generator(cqt, rms_envelope, context_frames=context_frames)
+                fake_audio = generator(cqt_extended, rms_envelope, context_frames=context_frames)
 
             supervision = build_extended_supervision(
                 prediction=fake_audio,
@@ -141,7 +145,7 @@ def export_preview_wavs(
                 end_sample=supervision_end_sample,
             )
 
-            batch_size = int(cqt.shape[0])
+            batch_size = int(cqt_extended.shape[0])
             source_paths = batch.get(
                 "source_path",
                 [""] * batch_size,

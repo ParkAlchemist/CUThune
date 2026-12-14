@@ -288,41 +288,48 @@ class CQTVocoderDataset(Dataset):
 
         audio_segment = audio_extended[..., supervision_start:supervision_end].clone()
 
-        augmentation_result: (AugmentationResult | None) = None
+        augmentation_result: AugmentationResult | None = None
 
         if self.split == "train" and self.augmentation.enabled:
-            augmentation_result = (
-                augment_vocoder_segment(
-                    cqt=cqt_extended,
-                    linear_rms=rms_extended,
-                    normalized_rms=normalized_rms_extended,
-                    audio=audio_segment,
-                    config=self.augmentation,
-                    audio_extended=audio_extended,
-                )
+            augmentation_result = augment_vocoder_segment(
+                cqt=cqt_extended,
+                linear_rms=rms_extended,
+                normalized_rms=normalized_rms_extended,
+                audio=audio_segment,
+                audio_extended=audio_extended,
+                config=self.augmentation,
             )
 
-            cqt_segment = augmentation_result.cqt[..., center_start:center_end]
-            rms_segment = augmentation_result.linear_rms[..., center_start:center_end]
-            normalized_rms_segment = augmentation_result.normalized_rms[..., center_start:center_end]
+            # Update all extended tensors with their augmented versions.
+            cqt_extended = augmentation_result.cqt
+            rms_extended = augmentation_result.linear_rms
+            normalized_rms_extended = augmentation_result.normalized_rms
+
+            # The augmentation function returns the augmented extended
+            # waveform when audio_extended is supplied.
             audio_extended = augmentation_result.audio
 
-            if augmentation_result.gain_applied:
-                applied_gain = 10 ** (
-                    augmentation_result.applied_gain_db / 20.0
-                )
+        # Derive the central tensors from the final extended tensors.
+        # This guarantees that augmentation is consistent.
+        cqt_segment = cqt_extended[
+            ...,
+            center_start:center_end,
+        ]
 
-                audio_segment = audio_segment * applied_gain
+        rms_segment = rms_extended[
+            ...,
+            center_start:center_end,
+        ]
 
-            if not torch.allclose(
-                audio_extended[..., supervision_start:supervision_end],
-                audio_segment,
-                atol=1e-6,
-                rtol=1e-6,
-            ):
-                raise RuntimeError(
-                    f"Augmented central audio does not match the extended reference waveform."
-                )
+        normalized_rms_segment = normalized_rms_extended[
+            ...,
+            center_start:center_end,
+        ]
+
+        audio_segment = audio_extended[
+            ...,
+            supervision_start:supervision_end,
+        ].clone()
 
         silence_fraction = float(
             (rms_segment < self.sampling.silence_rms_threshold)
@@ -336,7 +343,6 @@ class CQTVocoderDataset(Dataset):
             requested_gain_db = 0.0
             applied_gain_db = 0.0
             gain_was_limited = False
-
             cqt_noise_applied = False
             cqt_noise_rms = 0.0
             cqt_noise_max_abs = 0.0
@@ -345,7 +351,6 @@ class CQTVocoderDataset(Dataset):
             requested_gain_db = augmentation_result.requested_gain_db
             applied_gain_db = augmentation_result.applied_gain_db
             gain_was_limited = augmentation_result.gain_was_limited
-
             cqt_noise_applied = augmentation_result.cqt_noise_applied
             cqt_noise_rms = augmentation_result.cqt_noise_rms
             cqt_noise_max_abs = augmentation_result.cqt_noise_max_abs
